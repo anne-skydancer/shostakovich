@@ -50,18 +50,18 @@ do-build:
 	cd ${WRKSRC}/engine && ${SETENV} ${MAKE_ENV} ${CARGO_ENV} \
 		cargo build --release --offline --locked --jobs ${MAKE_JOBS_NUMBER}
 	${MKDIR} ${WRKDIR}/bin
-	cd ${WRKSRC}/control && ${SETENV} ${MAKE_ENV} ${GO_ENV} \
-		${GO_CMD} build ${GO_BUILDFLAGS} -o ${WRKDIR}/bin/shostakovich-control ./cmd/shostakovich-control
-	cd ${WRKSRC}/control && ${SETENV} ${MAKE_ENV} ${GO_ENV} \
-		${GO_CMD} build ${GO_BUILDFLAGS} -o ${WRKDIR}/bin/shostakovich-runner ./cmd/shostakovich-runner
-	cd ${WRKSRC}/control && ${SETENV} ${MAKE_ENV} ${GO_ENV} \
-		${GO_CMD} build ${GO_BUILDFLAGS} -o ${WRKDIR}/bin/shostakovich ./cmd/shostakovich
+	cd ${WRKSRC}/control && ${SETENV} ${MAKE_ENV} ${GO_ENV} GO111MODULE=on \
+		${GO_CMD} build ${GO_BUILDFLAGS} -mod=readonly -o ${WRKDIR}/bin/shostakovich-control ./cmd/shostakovich-control
+	cd ${WRKSRC}/control && ${SETENV} ${MAKE_ENV} ${GO_ENV} GO111MODULE=on \
+		${GO_CMD} build ${GO_BUILDFLAGS} -mod=readonly -o ${WRKDIR}/bin/shostakovich-runner ./cmd/shostakovich-runner
+	cd ${WRKSRC}/control && ${SETENV} ${MAKE_ENV} ${GO_ENV} GO111MODULE=on \
+		${GO_CMD} build ${GO_BUILDFLAGS} -mod=readonly -o ${WRKDIR}/bin/shostakovich ./cmd/shostakovich
 
 do-test:
 	cd ${WRKSRC}/engine && ${SETENV} ${MAKE_ENV} ${CARGO_ENV} \
 		cargo test --release --offline --locked --jobs ${MAKE_JOBS_NUMBER}
-	cd ${WRKSRC}/control && ${SETENV} ${MAKE_ENV} ${GO_ENV} \
-		${GO_CMD} test ${GO_TESTFLAGS} ./...
+	cd ${WRKSRC}/control && ${SETENV} ${MAKE_ENV} ${GO_ENV} GO111MODULE=on \
+		${GO_CMD} test ${GO_TESTFLAGS} -mod=readonly ./...
 
 do-install:
 	${INSTALL_PROGRAM} ${WRKSRC}/engine/target/release/shostakovich-engine \
