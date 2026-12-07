@@ -10,10 +10,12 @@ WWW=		https://github.com/anne-skydancer/shostakovich
 LICENSE=	GPLv3
 LICENSE_FILE=	${WRKSRC}/LICENSE
 
-BUILD_DEPENDS=	go:lang/go \
-		rustc:lang/rust
+BUILD_DEPENDS=	rustc:lang/rust
 RUN_DEPENDS=	icecast:audio/icecast \
 		nginx:www/nginx
+
+USES=		go:1.24+,no_targets
+CGO_ENABLED=	0
 
 USE_GITHUB=	yes
 GH_ACCOUNT=	anne-skydancer
@@ -38,8 +40,7 @@ PGSQL_USES=		pgsql
 PGSQL_VARS=		WANT_PGSQL=server
 
 CARGO_ENV=	CARGO_HOME=${WRKDIR}/cargo-home
-GO_ENV=		CGO_ENABLED=0 \
-		GOTOOLCHAIN=local \
+GO_ENV+=	GOTOOLCHAIN=local \
 		GOPROXY=off \
 		GOFLAGS="-mod=readonly" \
 		GOCACHE=${WRKDIR}/go-cache \
@@ -50,17 +51,17 @@ do-build:
 		cargo build --release --offline --locked --jobs ${MAKE_JOBS_NUMBER}
 	${MKDIR} ${WRKDIR}/bin
 	cd ${WRKSRC}/control && ${SETENV} ${MAKE_ENV} ${GO_ENV} \
-		go build -trimpath -ldflags="-s -w" -o ${WRKDIR}/bin/shostakovich-control ./cmd/shostakovich-control
+		${GO_CMD} build ${GO_BUILDFLAGS} -o ${WRKDIR}/bin/shostakovich-control ./cmd/shostakovich-control
 	cd ${WRKSRC}/control && ${SETENV} ${MAKE_ENV} ${GO_ENV} \
-		go build -trimpath -ldflags="-s -w" -o ${WRKDIR}/bin/shostakovich-runner ./cmd/shostakovich-runner
+		${GO_CMD} build ${GO_BUILDFLAGS} -o ${WRKDIR}/bin/shostakovich-runner ./cmd/shostakovich-runner
 	cd ${WRKSRC}/control && ${SETENV} ${MAKE_ENV} ${GO_ENV} \
-		go build -trimpath -ldflags="-s -w" -o ${WRKDIR}/bin/shostakovich ./cmd/shostakovich
+		${GO_CMD} build ${GO_BUILDFLAGS} -o ${WRKDIR}/bin/shostakovich ./cmd/shostakovich
 
 do-test:
 	cd ${WRKSRC}/engine && ${SETENV} ${MAKE_ENV} ${CARGO_ENV} \
 		cargo test --release --offline --locked --jobs ${MAKE_JOBS_NUMBER}
 	cd ${WRKSRC}/control && ${SETENV} ${MAKE_ENV} ${GO_ENV} \
-		go test ./...
+		${GO_CMD} test ${GO_TESTFLAGS} ./...
 
 do-install:
 	${INSTALL_PROGRAM} ${WRKSRC}/engine/target/release/shostakovich-engine \
