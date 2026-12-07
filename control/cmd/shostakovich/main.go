@@ -32,8 +32,8 @@ func main() {
 			HostPath:        "/tank/streaming-server/media",
 			ZFSDataset:      "tank/streaming-server/media",
 			InsideMountPath: "/var/db/shostakovich/locations/media",
-			AppUID:          862,
-			AppGID:          862,
+			AppUID:          747,
+			AppGID:          747,
 			JailLayout:      storage.JailConfD,
 		})
 		fmt.Print(cmds)

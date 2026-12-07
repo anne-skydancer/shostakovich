@@ -1,0 +1,11 @@
+Shostakovich is a clean-room, native internet radio and personal/public audio
+broadcasting platform functionally equivalent to AzuraCast, designed from the
+ground up for FreeBSD VNET jails (on ZFS or UFS) and hardened Linux chroots.
+
+Lua 5.4 replaces Liquidsoap for station broadcast scripting, driving a per-station
+real-time 48 kHz Rust audio engine with gapless classical album playback and an
+open GPL-3.0 broadcast DSP chain (master_me + native stages). A pure-Go control
+plane manages PostgreSQL state, transactional background jobs, an embedded bulk
+SFTP server, and validated stock nginx virtual hosts, while per-station loopback
+Icecast servers and static HLS outputs keep listener delivery completely isolated
+from management restarts.

@@ -44,8 +44,8 @@ type OffJailRequest struct {
 	HostPath        string // e.g. "/tank/streaming-server/media"
 	ZFSDataset      string // e.g. "tank/streaming-server/media" (FreeBSD ZFS only)
 	InsideMountPath string // e.g. "/var/db/shostakovich/locations/media"
-	AppUID          int    // e.g. 862
-	AppGID          int    // e.g. 862
+	AppUID          int    // e.g. 747 (shostakovich FreeBSD port UID)
+	AppGID          int    // e.g. 747 (shostakovich FreeBSD port GID)
 	SharedGroupName string // e.g. "music" (for AccessExistingSharedRW)
 	SharedGID       int    // e.g. 1001
 	JailLayout      JailConfigLayout
