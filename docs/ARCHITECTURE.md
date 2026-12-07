@@ -30,7 +30,7 @@ Nothing proprietary is shipped, and no upload hooks exist for closed-source bina
 | **Control Plane** | Go (loopback/UDS only, never on listener path) | Replaces PHP/Symfony, Redis queue, and Python `supervisord` in one static binary with embedded SFTP server. |
 | **Public Edge** | Mandatory stock `nginx` (no OpenResty requirement) | Keeps Go out of the audio path; restarts/upgrades of Go drop zero listeners; available in official core repos on every target OS. |
 | **Stream Server** | Icecast (one loopback process per station) | Per-station failure isolation, ICY metadata interleaving, listener ring buffers, fallback mounts, and relay support. |
-| **Outputs** | Icecast mounts (`MP3`, `Ogg Vorbis`, `AAC-LC`) + separate `HLS` (`AAC-LC` in MPEG-TS) | Full multi-mount and multi-bitrate parity using 100% GPL-compatible open encoders (`LAME`, `libvorbis`/`oxivorbis`, `FFmpeg` native AAC-LC). |
+| **Outputs** | Icecast mounts (`MP3`, `Ogg Vorbis`, `AAC-LC`) + separate `HLS` (`AAC-LC` in MPEG-TS) | Full multi-mount and multi-bitrate parity behind a Rust `AudioEncoder` trait: pure-Rust crates (`rusty_mp3`, `oxivorbis`) immediately, with a parallel safe-Rust port of `libmp3lame` swapping in once qualified (`FFmpeg` native AAC-LC for AAC/HLS). |
 | **Inputs** | All standard formats incl. FLAC, WAV, MP3, Vorbis, Opus, ALAC, M4A/AAC | Non-DRM M4A/AAC plays natively; DRM/encrypted tracks are flagged `"encrypted, cannot play"` during scan and excluded from rotation. |
 | **Audio Processing** | Built-in GPL-3.0 DSP (`master_me` Faust→Rust + custom blocks + `ebur128`) | Open replacement for Stereo Tool with `Classical` (album-gain preserving dynamic range) and `General Radio` presets. |
 | **Clipped Files Rule** | Offline clip detection; air at most **2 times**, then quarantine from rotation | Protects broadcast quality without deleting operator files; quarantined tracks appear on an operator review list. |
@@ -91,7 +91,7 @@ Stations match AzuraCast's output model using open GPL-compatible codecs:
 
 | Output Family | Codec / Container | Encoder | Key Capabilities |
 | --- | --- | --- | --- |
-| **Icecast Mounts** | MP3 (`.mp3`), Ogg Vorbis (`.ogg`), AAC-LC in ADTS (`.m4a` / `.aac`) | `LAME` (LGPL), `libvorbis` / `oxivorbis` (BSD / Apache-2.0), `FFmpeg` native AAC-LC (LGPL) | Multiple mounts per station (e.g. `/stream.mp3` 128k, `/stream-hq.mp3` 320k, `/stream.ogg`, `/stream.m4a`); Icecast passes pre-encoded streams unmodified. |
+| **Icecast Mounts** | MP3 (`.mp3`), Ogg Vorbis (`.ogg`), AAC-LC in ADTS (`.m4a` / `.aac`) | `rusty_mp3` → safe-Rust `libmp3lame` port (`Apache-2.0` / `LGPL-2.0+`), `oxivorbis` (`Apache-2.0`), `FFmpeg` native AAC-LC (`LGPL`) | Multiple mounts per station (e.g. `/stream.mp3` 128k, `/stream-hq.mp3` 320k, `/stream.ogg`, `/stream.m4a`); behind a trait so the parallel safe-Rust `libmp3lame` port drops in seamlessly once qualified. |
 | **HLS Streams** | AAC-LC in `MPEG-TS` (`.ts` + master/variant `.m3u8`) | `FFmpeg` native AAC-LC + TS segmenter | Independent of Icecast. Multiple bitrate variants per station; defaults: **4 s** segments, **5** in playlist + **2** retained on disk; served statically by `nginx`. |
 
 - **Per-Mount Settings (AzuraCast Parity):** Mount path, display name, format, bitrate/VBR quality, `is_default` (drives web player & default now-playing listen URL), `is_visible_on_public_pages`, `is_public` (YP directories), `fallback_mount`, `enable_autodj` (when off, mount carries live DJs or relay only), `relay_url`, `intro_path`, `max_listener_duration`, `custom_listen_url`, and advanced Icecast mount overrides.
@@ -217,8 +217,8 @@ Shostakovich is distributed under **GNU GPL-3.0**. Every binary package release 
 | `mlua` + Lua 5.4 | Embedded station scripting engine | `MIT` | Compatible |
 | `master_me` (Faust → Rust) | Broadcast leveler, EQ, multiband M/S compressor, limiters | `GPL-3.0` | Native |
 | `ebur128` / `rubato` | BS.1770-4 loudness metering / sample-rate conversion | `MIT` | Compatible |
-| `LAME` (`libmp3lame`) | MP3 stream encoding | `LGPL-2.0+` | Compatible |
-| `libvorbis` / `libogg` / `oxivorbis` | Ogg Vorbis stream encoding | `BSD-3-Clause` / `Apache-2.0` | Compatible |
+| `rusty_mp3` → parallel safe-Rust `libmp3lame` port | Pure-Rust MP3 stream encoding (trait-backed swap once LAME port qualifies) | `Apache-2.0` / `LGPL-2.0+` or `GPL-3.0` | Compatible |
+| `oxivorbis` | Pure-Rust Ogg Vorbis stream encoding (bit-exact with `libvorbis 1.3.7`) | `Apache-2.0` | Compatible |
 | `FFmpeg` (baseline build, no `fdk-aac`) | AAC-LC decode/encode, MPEG-TS HLS muxing, legacy input ingest | `LGPL-2.1+` / `GPL-3.0` | Compatible |
 | `pgx` + PostgreSQL queue (`River` or native `SKIP LOCKED`) | Go PostgreSQL driver & transactional background jobs | `MIT` / `MPL-2.0` | Compatible |
 | `golang.org/x/crypto/ssh`, `pkg/sftp`, `gowebdav` | Embedded bulk SFTP server & remote SFTP/WebDAV storage clients | `BSD-3-Clause` / `BSD-2-Clause` | Compatible |
