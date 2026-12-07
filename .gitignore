@@ -1,4 +1,4 @@
-# OS / Editor files
+# OS & Editor files
 .DS_Store
 Thumbs.db
 Desktop.ini
@@ -7,10 +7,28 @@ Desktop.ini
 *.swp
 *~
 
-# Environment & secrets
+# Rust build artifacts
+/target/
+**/target/
+
+# Go build artifacts
+/bin/
+*.exe
+*.test
+*.out
+go.work.sum
+
+# Frontend build artifacts
+node_modules/
+/web/dist/
+
+# Environment, secrets & local runtime data
 .env
 .env.*
 !.env.example
+*.pem
+*.key
 
-# Logs
+# Logs & temporary files
 *.log
+/tmp/
