@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# systemd service unit for shostakovich-control (provided as one peer among s6, dinit, and OpenRC)
+
+[Unit]
+Description=Shostakovich Control Plane (Loopback Management & API)
+After=network.target shostakovich-runner.service
+
+[Service]
+Type=simple
+User=shostakovich
+Group=shostakovich
+RootDirectory=/srv/shostakovich
+ExecStart=/usr/bin/shostakovich-control --runtime-dir /var/run/shostakovich
+Restart=on-failure
+NoNewPrivileges=yes
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

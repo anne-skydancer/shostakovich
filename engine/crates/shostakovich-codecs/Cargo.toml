@@ -1,0 +1,6 @@
+[package]
+name = "shostakovich-codecs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pluggable AudioEncoder/AudioDecoder traits (rusty_mp3 -> mp3lame-rs, oxivorbis, AAC-LC) and encoder-sharing registry"

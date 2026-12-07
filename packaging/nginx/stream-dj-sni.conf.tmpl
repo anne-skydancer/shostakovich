@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# Stock nginx `stream {}` TLS SNI passthrough for Live DJ clients (BUTT, Mixxx, etc.)
+# Routes both `SOURCE /mount ICE/1.0` and HTTP `PUT` by SNI hostname without exposing
+# per-station firewall ports across VNET or host firewalls.
+
+map $ssl_preread_server_name $shostakovich_dj_backend {
+{{- range .Stations }}
+    {{.Hostname}} 127.0.0.1:{{.DJLoopbackPort}};
+{{- end }}
+    default 127.0.0.1:9; # Fail closed on unknown SNI hostnames
+}
+
+server {
+    listen 8443;
+    listen [::]:8443;
+    ssl_preread on;
+    proxy_connect_timeout 10s;
+    proxy_timeout 86400s;
+    proxy_pass $shostakovich_dj_backend;
+}

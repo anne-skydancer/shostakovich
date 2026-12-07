@@ -1,0 +1,12 @@
+[package]
+name = "shostakovich-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Per-station real-time broadcast audio engine daemon for Shostakovich"
+
+[dependencies]
+shostakovich-dsp = { path = "../shostakovich-dsp" }
+shostakovich-codecs = { path = "../shostakovich-codecs" }
+shostakovich-lua = { path = "../shostakovich-lua" }
+shostakovich-ipc = { path = "../shostakovich-ipc" }

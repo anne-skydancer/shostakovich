@@ -1,0 +1,20 @@
+#!/sbin/openrc-run
+# SPDX-License-Identifier: GPL-3.0-only
+# OpenRC init script for shostakovich-control (looks up user + extra groups on host, then enters chroot)
+
+name="shostakovich-control"
+description="Shostakovich radio platform control plane"
+: ${shostakovich_chroot:="/srv/shostakovich"}
+: ${shostakovich_user:="shostakovich"}
+
+command="/usr/bin/shostakovich-control"
+command_args="--runtime-dir /var/run/shostakovich"
+command_user="${shostakovich_user}"
+command_background=true
+pidfile="/run/${RC_SVCNAME}.pid"
+start_stop_daemon_args="--chroot ${shostakovich_chroot} --no-new-privs"
+
+depend() {
+    need net shostakovich-runner
+    use postgresql nginx
+}

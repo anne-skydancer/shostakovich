@@ -1,0 +1,6 @@
+[package]
+name = "shostakovich-lua"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Sandboxed Lua 5.4 hook slots and real-time-safe scripting contract replacing Liquidsoap"

@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# dinit service description for shostakovich-runner
+type = process
+command = /usr/bin/setpriv --reuid=shostakovich --regid=shostakovich --init-groups --inh-caps=-all --no-new-privs /usr/sbin/chroot /srv/shostakovich /usr/bin/shostakovich-runner --runtime-dir /var/run/shostakovich
+smooth-recovery = true
+restart = true
+rlimit-nofile = 65536

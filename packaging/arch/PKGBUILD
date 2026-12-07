@@ -1,0 +1,40 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# Maintainer: Anne Skydancer
+pkgname=shostakovich
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Native Rust/Go/Lua internet radio broadcasting platform (clean-room GPL-3.0)"
+arch=('x86_64' 'aarch64')
+url="https://github.com/anne-skydancer/shostakovich"
+license=('GPL-3.0-only')
+depends=('nginx' 'postgresql' 'icecast' 'ffmpeg')
+makedepends=('rust' 'cargo' 'go')
+source=("${pkgname}-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz")
+sha256sums=('SKIP')
+
+build() {
+    cd "${srcdir}/${pkgname}-${pkgver}/engine"
+    cargo build --release --locked
+
+    cd "${srcdir}/${pkgname}-${pkgver}/control"
+    CGO_ENABLED=0 go build -trimpath -o ../bin/shostakovich-control ./cmd/shostakovich-control
+    CGO_ENABLED=0 go build -trimpath -o ../bin/shostakovich-runner  ./cmd/shostakovich-runner
+    CGO_ENABLED=0 go build -trimpath -o ../bin/shostakovich         ./cmd/shostakovich
+}
+
+check() {
+    cd "${srcdir}/${pkgname}-${pkgver}/engine"
+    cargo test --release --locked
+
+    cd "${srcdir}/${pkgname}-${pkgver}/control"
+    go test ./...
+}
+
+package() {
+    cd "${srcdir}/${pkgname}-${pkgver}"
+    install -Dm755 "engine/target/release/shostakovich-engine" "${pkgdir}/usr/bin/shostakovich-engine"
+    install -Dm755 "bin/shostakovich-control"                  "${pkgdir}/usr/bin/shostakovich-control"
+    install -Dm755 "bin/shostakovich-runner"                   "${pkgdir}/usr/bin/shostakovich-runner"
+    install -Dm755 "bin/shostakovich"                          "${pkgdir}/usr/bin/shostakovich"
+    install -Dm644 "LICENSE"                                   "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+}

@@ -1,0 +1,9 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-only
+# s6 run script for shostakovich-control (resolves host UID/GID/supplementary groups before chroot)
+exec 2>&1
+CHROOT_DIR="${SHOSTAKOVICH_CHROOT:-/srv/shostakovich}"
+exec s6-envuidgid shostakovich \
+    chroot "${CHROOT_DIR}" \
+    s6-applyuidgid -U \
+    /usr/bin/shostakovich-control --runtime-dir /var/run/shostakovich

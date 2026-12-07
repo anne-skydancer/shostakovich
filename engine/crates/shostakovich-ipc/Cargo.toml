@@ -1,0 +1,6 @@
+[package]
+name = "shostakovich-ipc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Length-prefixed Unix-socket IPC framing and autonomous station snapshot contracts"

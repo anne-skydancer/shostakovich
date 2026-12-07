@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# systemd service unit for shostakovich-runner
+
+[Unit]
+Description=Shostakovich Per-Station Audio & Icecast Supervisor
+After=network.target
+
+[Service]
+Type=simple
+User=shostakovich
+Group=shostakovich
+RootDirectory=/srv/shostakovich
+ExecStart=/usr/bin/shostakovich-runner --runtime-dir /var/run/shostakovich
+Restart=always
+NoNewPrivileges=yes
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

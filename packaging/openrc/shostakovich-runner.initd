@@ -1,0 +1,19 @@
+#!/sbin/openrc-run
+# SPDX-License-Identifier: GPL-3.0-only
+# OpenRC init script for shostakovich-runner
+
+name="shostakovich-runner"
+description="Shostakovich per-station audio engine and Icecast supervisor"
+: ${shostakovich_chroot:="/srv/shostakovich"}
+: ${shostakovich_user:="shostakovich"}
+
+command="/usr/bin/shostakovich-runner"
+command_args="--runtime-dir /var/run/shostakovich"
+command_user="${shostakovich_user}"
+command_background=true
+pidfile="/run/${RC_SVCNAME}.pid"
+start_stop_daemon_args="--chroot ${shostakovich_chroot} --no-new-privs"
+
+depend() {
+    need net
+}

@@ -1,0 +1,55 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-only
+#
+# FreeBSD rc.d service script for Shostakovich (inside VNET jail)
+# Enable inside jail: sysrc shostakovich_enable="YES"
+#
+# PROVIDE: shostakovich
+# REQUIRE: LOGIN postgresql nginx
+# KEYWORD: shutdown
+
+. /etc/rc.subr
+
+name="shostakovich"
+rcvar="shostakovich_enable"
+
+load_rc_config $name
+
+: ${shostakovich_enable:="NO"}
+: ${shostakovich_user:="shostakovich"}
+: ${shostakovich_runtime_dir:="/var/run/shostakovich"}
+
+pidfile="${shostakovich_runtime_dir}/shostakovich-control.pid"
+runner_pidfile="${shostakovich_runtime_dir}/shostakovich-runner.pid"
+
+control_bin="/usr/local/bin/shostakovich-control"
+runner_bin="/usr/local/bin/shostakovich-runner"
+
+start_precmd="shostakovich_prestart"
+start_cmd="shostakovich_start"
+stop_cmd="shostakovich_stop"
+
+shostakovich_prestart()
+{
+    install -d -o "${shostakovich_user}" -g "${shostakovich_user}" -m 0750 "${shostakovich_runtime_dir}"
+}
+
+shostakovich_start()
+{
+    echo "Starting shostakovich-runner and shostakovich-control."
+    /usr/sbin/daemon -r -P "${runner_pidfile}" -u "${shostakovich_user}" \
+        "${runner_bin}" --runtime-dir "${shostakovich_runtime_dir}"
+    /usr/sbin/daemon -r -P "${pidfile}" -u "${shostakovich_user}" \
+        "${control_bin}" --runtime-dir "${shostakovich_runtime_dir}"
+}
+
+shostakovich_stop()
+{
+    for pf in "${pidfile}" "${runner_pidfile}"; do
+        if [ -f "${pf}" ]; then
+            kill -TERM "$(cat "${pf}")" 2>/dev/null || true
+        fi
+    done
+}
+
+run_rc_command "$1"
