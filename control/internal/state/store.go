@@ -1274,7 +1274,7 @@ func (s *Store) SetHLSSettings(stationSlug string, enableHLS bool, segmentLenSec
 			seen[br] = true
 			vars = append(vars, HLSVariantConfig{
 				Name:        fmt.Sprintf("aac_%d", br),
-				BitrateKbps: br,
+				BitrateKbps: uint16(br),
 			})
 		}
 		if len(vars) > 0 {
