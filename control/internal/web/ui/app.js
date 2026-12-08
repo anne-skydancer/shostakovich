@@ -746,7 +746,7 @@ const App = {
                     <td><strong>{{ p.name }}</strong></td>
                     <td>
                       <code>{{ p.play_mode }}</code>
-                      <span class="badge warn" v-if="p.pure_random">pure random</span>
+                      <span class="badge warn" v-if="p.pure_random">random</span>
                       <span class="badge" v-else>deck shuffle</span>
                     </td>
                     <td>{{ p.priority }}</td>
@@ -799,7 +799,7 @@ const App = {
               <div class="row" style="margin-bottom:0.8rem">
                 <label>
                   <input type="checkbox" v-model="state.playlistForm.pure_random">
-                  <strong>Completely random</strong> (memoryless 1/N dice roll — ignore deck cycle &amp; anti-repeat cooldowns)
+                  <strong>Random</strong> (ignore deck cycle &amp; anti-repeat cooldowns)
                 </label>
               </div>
               <button class="btn primary" @click="savePlaylist">Save Playlist</button>
