@@ -10,3 +10,4 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 shostakovich-codecs = { path = "../shostakovich-codecs" }
 shostakovich-dsp = { path = "../shostakovich-dsp" }
+shostakovich-lua = { path = "../shostakovich-lua" }

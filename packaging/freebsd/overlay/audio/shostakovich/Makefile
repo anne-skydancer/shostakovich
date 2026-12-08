@@ -1,6 +1,6 @@
 PORTNAME=	shostakovich
 DISTVERSIONPREFIX=	v
-DISTVERSION=	0.1.0-alpha4
+DISTVERSION=	0.1.0-alpha5
 CATEGORIES=	audio www
 
 MAINTAINER=	anne@skydancerfamily.net

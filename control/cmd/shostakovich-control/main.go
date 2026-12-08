@@ -20,7 +20,6 @@ import (
 	"time"
 
 	"github.com/anne-skydancer/shostakovich/control/internal/db"
-	"github.com/anne-skydancer/shostakovich/control/internal/runner"
 	"github.com/anne-skydancer/shostakovich/control/internal/sandbox"
 	"github.com/anne-skydancer/shostakovich/control/internal/sftpd"
 	"github.com/anne-skydancer/shostakovich/control/internal/state"
@@ -32,6 +31,7 @@ const version = "0.1.0"
 func main() {
 	listenAddr := flag.String("listen", "127.0.0.1:9080", "Loopback HTTP bind address behind nginx")
 	sftpListen := flag.String("sftp-listen", "127.0.0.1:2022", "Embedded station-scoped SFTP bind address (empty to disable)")
+	engineBin := flag.String("engine-bin", "shostakovich-engine", "Path to shostakovich-engine binary for offline BS.1770 loudness analysis")
 	postgresDSN := flag.String("postgres-dsn", os.Getenv("SHOSTAKOVICH_POSTGRES_DSN"), "Optional PostgreSQL DSN (e.g. host=/tmp dbname=shostakovich sslmode=disable)")
 	dataDir := flag.String("data-dir", "/var/db/shostakovich", "Persistent platform state and storage root")
 	runtimeDir := flag.String("runtime-dir", "/var/run/shostakovich", "Runtime socket, HLS, and Icecast config directory")
@@ -101,13 +101,13 @@ func main() {
 		if err != nil {
 			return err
 		}
-		if err := web.MaterializeStationArtifacts(store, *st, *runtimeDir); err != nil {
+		// Best-effort offline ITU-R BS.1770-4 track + album loudness & clipping scan before snapshot materialization.
+		_, _, _, _ = web.RunEngineLibraryAnalysis(store, *st, *runtimeDir, *engineBin)
+		st, err = store.GetStation(p.Station)
+		if err != nil {
 			return err
 		}
-		sockPath := filepath.Join(*runtimeDir, "stations", st.Slug, "engine.sock")
-		snapPath := filepath.Join(*runtimeDir, "stations", st.Slug, "snapshot.json")
-		_ = runner.PushSnapshotOverSocket(sockPath, snapPath)
-		return nil
+		return web.MaterializeAndPushStation(store, *st, *runtimeDir)
 	})
 	worker.Register(db.JobKindStorageVerify, func(jobCtx context.Context, _ json.RawMessage) error {
 		store.VerifyAllStorageLocations(jobCtx)

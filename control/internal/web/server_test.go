@@ -173,4 +173,79 @@ func TestEndToEndSetupDisarmLoginAndStationCreation(t *testing.T) {
 		snap.Units[0].Tracks[2].Title != "O patria mia" {
 		t.Fatalf("expected Aida multi-disc tracks in strict Disc 1 -> Disc 2 order, got %+v", snap.Units[0].Tracks)
 	}
+
+	// 7. Configure Live DJ account, Lua 5.4 hook slot, DSP/share_encoders, and BS.1770 loudness + clipped quarantine
+	doAuthedPost := func(path string, payload any, wantStatus int) {
+		b, _ := json.Marshal(payload)
+		r, _ := http.NewRequest(http.MethodPost, ts.URL+path, bytes.NewReader(b))
+		r.Header.Set("Content-Type", "application/json")
+		for _, c := range cookies {
+			r.AddCookie(c)
+		}
+		res, err := http.DefaultClient.Do(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res.Body.Close()
+		if res.StatusCode != wantStatus {
+			t.Fatalf("POST %s returned %d, want %d", path, res.StatusCode, wantStatus)
+		}
+	}
+
+	doAuthedPost("/api/v1/stations/leningrad/djs", map[string]any{
+		"username":     "anne_live",
+		"password":     "Mahler-Symphony-9",
+		"display_name": "DJ Anne",
+	}, http.StatusCreated)
+
+	doAuthedPost("/api/v1/stations/leningrad/lua-hooks", map[string]any{
+		"slot":          "top",
+		"is_enabled":    true,
+		"script_source": `shostakovich.log("station ready")`,
+	}, http.StatusCreated)
+
+	doAuthedPost("/api/v1/stations/leningrad/dsp", map[string]any{
+		"dsp_preset":      "general_radio",
+		"share_encoders":  true,
+		"record_live_dj":  true,
+		"dj_crossfade_ms": 1500,
+	}, http.StatusOK)
+
+	// Simulate BS.1770 engine report flagging Queen/Innuendo as clipped
+	_, clippedN, _, err := st.ApplyLibraryAnalysisReport("leningrad", []byte(`{
+		"albums": [
+			{
+				"relative_dir": "Verdi/Aida",
+				"album_integrated_lufs": -19.4,
+				"tracks": [
+					{"relative_path": "Verdi/Aida/1-01 Prelude.flac", "integrated_lufs": -24.1, "true_peak_dbfs": -3.2, "duration_frames_48k": 480000, "is_clipped": false, "is_encrypted": false}
+				]
+			},
+			{
+				"relative_dir": "Queen/Innuendo",
+				"album_integrated_lufs": -9.2,
+				"tracks": [
+					{"relative_path": "Queen/Innuendo/01 - Innuendo.flac", "integrated_lufs": -9.2, "true_peak_dbfs": 0.4, "duration_frames_48k": 480000, "is_clipped": true, "is_encrypted": false}
+				]
+			}
+		]
+	}`))
+	if err != nil || clippedN != 1 {
+		t.Fatalf("ApplyLibraryAnalysisReport failed: clipped=%d err=%v", clippedN, err)
+	}
+
+	qReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/stations/leningrad/quarantined-media", nil)
+	for _, c := range cookies {
+		qReq.AddCookie(c)
+	}
+	qResp, err := http.DefaultClient.Do(qReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var flagged []state.MediaAnalysisEntry
+	_ = json.NewDecoder(qResp.Body).Decode(&flagged)
+	qResp.Body.Close()
+	if len(flagged) != 1 || !flagged[0].IsClipped || flagged[0].RelativePath != "Queen/Innuendo/01 - Innuendo.flac" {
+		t.Fatalf("expected clipped track on review list, got %+v", flagged)
+	}
 }

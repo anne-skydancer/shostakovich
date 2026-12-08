@@ -14,7 +14,7 @@ use std::path::Path;
 use symphonia::core::codecs::audio::AudioDecoderOptions;
 use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::{FormatOptions, probe::Hint};
-use symphonia::core::io::{MediaSource, MediaSourceStream};
+use symphonia::core::io::{MediaSource, MediaSourceStream, ReadOnlySource};
 use symphonia::core::meta::MetadataOptions;
 
 /// Decoded `48 kHz` interleaved stereo `f32` audio buffer with extracted source hygiene metadata.
@@ -123,6 +123,109 @@ pub fn decode_bytes_to_48k_stereo(
     decode_media_source_to_48k_stereo(Box::new(Cursor::new(bytes)), &hint)
 }
 
+/// Continuously decodes a non-seekable live audio stream (e.g. an Icecast `SOURCE` or HTTP `PUT`
+/// live DJ feed carrying MP3, Ogg Vorbis, FLAC, or WAV) packet-by-packet to `48 kHz` stereo `f32`,
+/// invoking `on_pcm_chunk` as frames arrive until EOF or `on_pcm_chunk` returns `false`.
+pub fn stream_decode_reader_to_48k_stereo<R, F>(
+    reader: R,
+    ext_hint: Option<&str>,
+    mut on_pcm_chunk: F,
+) -> Result<(), DecodeError>
+where
+    R: Read + Send + Sync + 'static,
+    F: FnMut(&[f32]) -> bool,
+{
+    let mut hint = Hint::new();
+    if let Some(e) = ext_hint {
+        hint.with_extension(e);
+    }
+    let source = ReadOnlySource::new(reader);
+    let mss = MediaSourceStream::new(Box::new(source), Default::default());
+
+    let mut format = symphonia::default::get_probe()
+        .probe(&hint, mss, FormatOptions::default(), MetadataOptions::default())
+        .map_err(|e| DecodeError::Format(e.to_string()))?;
+
+    let (track_id, audio_params) = format
+        .tracks()
+        .iter()
+        .find_map(|t| {
+            t.codec_params
+                .as_ref()
+                .and_then(|cp| cp.audio().cloned())
+                .map(|ap| (t.id, ap))
+        })
+        .ok_or_else(|| DecodeError::Format("no decodable audio track in live stream".into()))?;
+
+    let mut decoder = symphonia::default::get_codecs()
+        .make_audio_decoder(&audio_params, &AudioDecoderOptions::default())
+        .map_err(|e| DecodeError::Format(e.to_string()))?;
+
+    let mut resampler: Option<StereoResampler> = None;
+    let mut raw_interleaved: Vec<f32> = Vec::new();
+    let mut stereo_scratch: Vec<f32> = Vec::new();
+    let mut out_chunk_48k: Vec<f32> = Vec::new();
+
+    loop {
+        let packet = match format.next_packet() {
+            Ok(Some(pkt)) => pkt,
+            Ok(None) => break,
+            Err(SymphoniaError::IoError(ref io_err))
+                if matches!(
+                    io_err.kind(),
+                    std::io::ErrorKind::UnexpectedEof
+                        | std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::ConnectionAborted
+                        | std::io::ErrorKind::BrokenPipe
+                ) =>
+            {
+                break;
+            }
+            Err(SymphoniaError::ResetRequired) => {
+                decoder.reset();
+                resampler = None;
+                continue;
+            }
+            Err(e) => return Err(DecodeError::Format(e.to_string())),
+        };
+
+        if packet.track_id != track_id {
+            continue;
+        }
+
+        match decoder.decode(&packet) {
+            Ok(decoded) => {
+                if decoded.is_empty() {
+                    continue;
+                }
+                let pkt_rate = decoded.spec().rate();
+                let pkt_ch = decoded.num_planes().max(1);
+                let rs = resampler
+                    .get_or_insert_with(|| StereoResampler::new(pkt_rate, ENGINE_SAMPLE_RATE_HZ));
+
+                raw_interleaved.clear();
+                decoded.copy_to_vec_interleaved::<f32>(&mut raw_interleaved);
+                upmix_or_downmix_to_stereo(&raw_interleaved, pkt_ch, &mut stereo_scratch);
+
+                out_chunk_48k.clear();
+                rs.process(&stereo_scratch, &mut out_chunk_48k);
+                if !out_chunk_48k.is_empty() && !on_pcm_chunk(&out_chunk_48k) {
+                    break;
+                }
+            }
+            Err(SymphoniaError::DecodeError(_)) => continue,
+            Err(SymphoniaError::ResetRequired) => {
+                decoder.reset();
+                resampler = None;
+                continue;
+            }
+            Err(e) => return Err(DecodeError::Format(e.to_string())),
+        }
+    }
+
+    Ok(())
+}
+
 fn decode_media_source_to_48k_stereo(
     source: Box<dyn MediaSource>,
     hint: &Hint,
@@ -167,7 +270,13 @@ fn decode_media_source_to_48k_stereo(
             Ok(Some(pkt)) => pkt,
             Ok(None) => break,
             Err(SymphoniaError::IoError(ref io_err))
-                if io_err.kind() == std::io::ErrorKind::UnexpectedEof =>
+                if matches!(
+                    io_err.kind(),
+                    std::io::ErrorKind::UnexpectedEof
+                        | std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::ConnectionAborted
+                        | std::io::ErrorKind::BrokenPipe
+                ) =>
             {
                 break;
             }

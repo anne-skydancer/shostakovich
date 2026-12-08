@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -344,6 +345,147 @@ func (s *Server) handleStationSubroutes(w http.ResponseWriter, r *http.Request) 
 		_, err := runner.CallEngineRPC(sockPath, "engine.skip_unit", nil)
 		writeJSON(w, http.StatusOK, map[string]any{"skipped_album": err == nil})
 
+	case "djs":
+		switch r.Method {
+		case http.MethodGet:
+			accts, err := s.store.ListDJAccountsRedacted(slug)
+			if err != nil {
+				writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+				return
+			}
+			writeJSON(w, http.StatusOK, accts)
+
+		case http.MethodPost:
+			var req struct {
+				Username    string `json:"username"`
+				Password    string `json:"password"`
+				DisplayName string `json:"display_name"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+				return
+			}
+			st, err := s.store.UpsertDJAccount(slug, req.Username, req.Password, req.DisplayName)
+			if err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+				return
+			}
+			if err := MaterializeAndPushStation(s.store, *st, s.runtimeDir); err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+				return
+			}
+			writeJSON(w, http.StatusCreated, map[string]any{
+				"username":     req.Username,
+				"display_name": req.DisplayName,
+			})
+
+		default:
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		}
+
+	case "lua-hooks":
+		switch r.Method {
+		case http.MethodGet:
+			st, err := s.store.GetStation(slug)
+			if err != nil {
+				writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+				return
+			}
+			writeJSON(w, http.StatusOK, st.LuaHooks)
+
+		case http.MethodPost:
+			var req state.LuaHookConfig
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+				return
+			}
+			// If live engine socket is online, validate in its Lua 5.4 staging VM before saving!
+			sockPath := filepath.Join(s.runtimeDir, "stations", slug, "engine.sock")
+			if rawResp, rpcErr := runner.CallEngineRPC(sockPath, "engine.validate_lua", []state.LuaHookConfig{req}); rpcErr == nil {
+				var check struct {
+					Error *struct {
+						Message string `json:"message"`
+					} `json:"error"`
+				}
+				if json.Unmarshal(rawResp, &check) == nil && check.Error != nil {
+					writeJSON(w, http.StatusBadRequest, map[string]string{"error": check.Error.Message})
+					return
+				}
+			}
+			st, err := s.store.UpsertLuaHook(slug, req.Slot, req.IsEnabled, req.ScriptSource)
+			if err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+				return
+			}
+			if err := MaterializeAndPushStation(s.store, *st, s.runtimeDir); err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+				return
+			}
+			writeJSON(w, http.StatusCreated, st.LuaHooks)
+
+		default:
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		}
+
+	case "dsp":
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		var req struct {
+			DSPPreset     string `json:"dsp_preset"`
+			ShareEncoders bool   `json:"share_encoders"`
+			RecordLiveDJ  bool   `json:"record_live_dj"`
+			DJCrossfadeMs uint32 `json:"dj_crossfade_ms"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+			return
+		}
+		st, err := s.store.UpdateBroadcastSettings(slug, req.DSPPreset, req.ShareEncoders, req.RecordLiveDJ, req.DJCrossfadeMs)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		if err := MaterializeAndPushStation(s.store, *st, s.runtimeDir); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, st)
+
+	case "quarantined-media":
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		list, err := s.store.ListFlaggedAndQuarantinedMedia(slug)
+		if err != nil {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, list)
+
+	case "analyze":
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		st, err := s.store.GetStation(slug)
+		if err != nil {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+			return
+		}
+		tracks, clipped, encrypted, err := RunEngineLibraryAnalysis(s.store, *st, s.runtimeDir, "shostakovich-engine")
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"tracks_analyzed": tracks,
+			"clipped_tracks":  clipped,
+			"encrypted_drm":   encrypted,
+		})
+
 	default:
 		http.NotFound(w, r)
 	}
@@ -447,6 +589,40 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	fmt.Fprint(w, `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Shostakovich</title></head>
 <body><h1>Shostakovich Broadcast Control Plane</h1><p>Platform status: OWNED (setup disarmed).</p></body></html>`)
+}
+
+// MaterializeAndPushStation writes autonomous station artifacts and best-effort pushes
+// the updated snapshot over `engine.sock`.
+func MaterializeAndPushStation(store *state.Store, st state.Station, runtimeDir string) error {
+	if err := MaterializeStationArtifacts(store, st, runtimeDir); err != nil {
+		return err
+	}
+	sockPath := filepath.Join(runtimeDir, "stations", st.Slug, "engine.sock")
+	snapPath := filepath.Join(runtimeDir, "stations", st.Slug, "snapshot.json")
+	_ = runner.PushSnapshotOverSocket(sockPath, snapPath)
+	return nil
+}
+
+// RunEngineLibraryAnalysis invokes `shostakovich-engine --analyze-library <mediaDir>`
+// to compute ITU-R BS.1770-4 track & album LUFS, 4x inter-sample True Peak, DRM flags,
+// and digital clipping flags, then updates `snapshot.json`.
+func RunEngineLibraryAnalysis(store *state.Store, st state.Station, runtimeDir, engineBin string) (int, int, int, error) {
+	if engineBin == "" {
+		engineBin = "shostakovich-engine"
+	}
+	out, err := exec.Command(engineBin, "--analyze-library", st.MediaDir).Output()
+	if err != nil {
+		return 0, 0, 0, fmt.Errorf("run %s --analyze-library: %w", engineBin, err)
+	}
+	tracks, clipped, enc, err := store.ApplyLibraryAnalysisReport(st.Slug, out)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	updated, err := store.GetStation(st.Slug)
+	if err == nil {
+		_ = MaterializeAndPushStation(store, *updated, runtimeDir)
+	}
+	return tracks, clipped, enc, nil
 }
 
 // MaterializeStationArtifacts writes the station's autonomous snapshot.json,

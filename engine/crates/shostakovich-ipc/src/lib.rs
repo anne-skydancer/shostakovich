@@ -9,6 +9,8 @@
 use serde::{Deserialize, Serialize};
 use shostakovich_codecs::OutputCodec;
 use shostakovich_dsp::DspPreset;
+use shostakovich_dsp::processor::BroadcastDspConfig;
+use shostakovich_lua::LuaHookScript;
 use std::io::{self, Read, Write};
 
 /// Current IPC wire protocol version.
@@ -101,6 +103,15 @@ pub struct BroadcastUnit {
     pub tracks: Vec<QueuedTrack>,
 }
 
+/// Authorized Live DJ streamer account inside [`StationSnapshot`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DjAccountSnapshot {
+    pub username: String,
+    pub password: String,
+    #[serde(default)]
+    pub display_name: String,
+}
+
 /// Persisted active Broadcast-Unit cursor (`<run>/stations/<slug>/cursor.json`) enabling
 /// seamless mid-album resume after a host reboot or engine restart (e.g., resuming Act III
 /// Disc 2 Track 4 of *Aida* rather than dropping the opera or restarting Act I).
@@ -125,14 +136,30 @@ pub struct StationSnapshot {
     /// (`http://<public_host>/<station_slug>/stream/<mount>`).
     pub public_host: String,
     pub icecast_loopback_port: u16,
+    #[serde(default)]
+    pub dj_loopback_port: u16,
     pub icecast_source_user: String,
     pub icecast_source_password: String,
     #[serde(default)]
     pub dsp_preset: DspPreset,
+    #[serde(default)]
+    pub dsp_config: Option<BroadcastDspConfig>,
     #[serde(default = "default_target_lufs")]
     pub target_lufs: f32,
     #[serde(default)]
     pub share_encoders: bool,
+    #[serde(default)]
+    pub dj_accounts: Vec<DjAccountSnapshot>,
+    #[serde(default = "default_dj_crossfade_ms")]
+    pub dj_crossfade_ms: u32,
+    #[serde(default = "default_dj_grace_ms")]
+    pub dj_reconnect_grace_ms: u32,
+    #[serde(default)]
+    pub record_live_dj: bool,
+    #[serde(default)]
+    pub recordings_dir: String,
+    #[serde(default)]
+    pub lua_hooks: Vec<LuaHookScript>,
     #[serde(default)]
     pub mounts: Vec<MountSnapshot>,
     #[serde(default)]
@@ -164,6 +191,12 @@ const fn default_hls_window() -> u16 {
 }
 const fn default_hls_overhead() -> u16 {
     2
+}
+const fn default_dj_crossfade_ms() -> u32 {
+    1200
+}
+const fn default_dj_grace_ms() -> u32 {
+    3000
 }
 
 /// Public mount descriptor written inside `nowplaying.json` with portless HTTP & HTTPS URLs.
@@ -198,6 +231,8 @@ pub struct NowPlayingStatus {
     #[serde(default)]
     pub unit_track_total: usize,
     pub is_live_dj: bool,
+    #[serde(default)]
+    pub live_dj_name: String,
     pub samples_rendered_48k: u64,
     pub mounts: Vec<PublicMountUrl>,
     pub hls_url_http: Option<String>,
@@ -310,6 +345,7 @@ impl StationSnapshot {
             unit_track_index: unit_pos,
             unit_track_total: unit_total,
             is_live_dj: false,
+            live_dj_name: String::new(),
             samples_rendered_48k,
             mounts,
             hls_url_http: hls_http,
@@ -433,11 +469,19 @@ mod tests {
             station_genre: "Classical".into(),
             public_host: "radio.skydancer.net".into(),
             icecast_loopback_port: 18000,
+            dj_loopback_port: 18005,
             icecast_source_user: "source".into(),
             icecast_source_password: "secret".into(),
             dsp_preset: DspPreset::Classical,
+            dsp_config: None,
             target_lufs: -18.0,
             share_encoders: false,
+            dj_accounts: Vec::new(),
+            dj_crossfade_ms: 1200,
+            dj_reconnect_grace_ms: 3000,
+            record_live_dj: false,
+            recordings_dir: String::new(),
+            lua_hooks: Vec::new(),
             mounts: vec![MountSnapshot {
                 mount_path: "/radio.mp3".into(),
                 display_name: "192k MP3".into(),

@@ -69,6 +69,15 @@ func main() {
 	case "queue":
 		runQueueSubcommand(os.Args[2:])
 
+	case "dsp":
+		runDSPSubcommand(os.Args[2:])
+
+	case "dj":
+		runDJSubcommand(os.Args[2:])
+
+	case "lua":
+		runLuaSubcommand(os.Args[2:])
+
 	case "storage":
 		runStorageSubcommand(os.Args[2:])
 
@@ -197,33 +206,101 @@ func runStationSubcommand(args []string) {
 }
 
 func runLibrarySubcommand(args []string) {
-	if len(args) == 0 || args[0] != "scan" {
-		fmt.Println("Usage: shostakovich library scan --station <slug> [--data-dir /var/db/shostakovich]")
+	if len(args) == 0 {
+		fmt.Println("Usage: shostakovich library <scan|analyze|quarantined> --station <slug>")
 		os.Exit(1)
 	}
-	fs := flag.NewFlagSet("library scan", flag.ExitOnError)
-	dataDir := fs.String("data-dir", "/var/db/shostakovich", "Data directory")
-	slug := fs.String("station", "", "Station slug")
-	_ = fs.Parse(args[1:])
+	switch args[0] {
+	case "scan":
+		fs := flag.NewFlagSet("library scan", flag.ExitOnError)
+		dataDir := fs.String("data-dir", "/var/db/shostakovich", "Data directory")
+		slug := fs.String("station", "", "Station slug")
+		_ = fs.Parse(args[1:])
 
-	store, err := state.Open(*dataDir, "localhost")
-	if err != nil {
-		fatal(err)
-	}
-	cat, err := store.ScanStationCatalog(*slug)
-	if err != nil {
-		fatal(err)
-	}
-	fmt.Printf("Storage -> Artist -> Album Folder hierarchy (%d album folders):\n", len(cat.Albums))
-	for _, alb := range cat.Albums {
-		fmt.Printf("  [%s] %s -> %s (%d tracks)\n", alb.StorageName, alb.ArtistFolder, alb.AlbumFolder, len(alb.Tracks))
-		for _, trk := range alb.Tracks {
-			flagStr := ""
-			if trk.IsEncrypted {
-				flagStr = " [ENCRYPTED - CANNOT PLAY]"
-			}
-			fmt.Printf("      %d.%02d %s%s\n", trk.DiscNumber, trk.TrackNumber, trk.Title, flagStr)
+		store, err := state.Open(*dataDir, "localhost")
+		if err != nil {
+			fatal(err)
 		}
+		cat, err := store.ScanStationCatalog(*slug)
+		if err != nil {
+			fatal(err)
+		}
+		fmt.Printf("Storage -> Artist -> Album Folder hierarchy (%d album folders):\n", len(cat.Albums))
+		for _, alb := range cat.Albums {
+			albLUFS := ""
+			if alb.AlbumLUFS != nil {
+				albLUFS = fmt.Sprintf(" [album=%.1f LUFS]", *alb.AlbumLUFS)
+			}
+			fmt.Printf("  [%s] %s -> %s (%d tracks)%s\n", alb.StorageName, alb.ArtistFolder, alb.AlbumFolder, len(alb.Tracks), albLUFS)
+			for _, trk := range alb.Tracks {
+				var flags []string
+				if trk.TrackLUFS != nil {
+					flags = append(flags, fmt.Sprintf("%.1f LUFS", *trk.TrackLUFS))
+				}
+				if trk.IsEncrypted {
+					flags = append(flags, "ENCRYPTED - CANNOT PLAY")
+				}
+				if trk.IsClipped {
+					flags = append(flags, fmt.Sprintf("CLIPPED (%d/2 airings)", trk.ClippedPlayCount))
+				}
+				meta := ""
+				if len(flags) > 0 {
+					meta = " [" + strings.Join(flags, ", ") + "]"
+				}
+				fmt.Printf("      %d.%02d %s%s\n", trk.DiscNumber, trk.TrackNumber, trk.Title, meta)
+			}
+		}
+
+	case "analyze":
+		fs := flag.NewFlagSet("library analyze", flag.ExitOnError)
+		dataDir := fs.String("data-dir", "/var/db/shostakovich", "Data directory")
+		runtimeDir := fs.String("runtime-dir", "/var/run/shostakovich", "Runtime directory")
+		engineBin := fs.String("engine-bin", "shostakovich-engine", "Path to shostakovich-engine")
+		slug := fs.String("station", "", "Station slug")
+		_ = fs.Parse(args[1:])
+
+		store, err := state.Open(*dataDir, "localhost")
+		if err != nil {
+			fatal(err)
+		}
+		st, err := store.GetStation(*slug)
+		if err != nil {
+			fatal(err)
+		}
+		tracks, clipped, encrypted, err := web.RunEngineLibraryAnalysis(store, *st, *runtimeDir, *engineBin)
+		if err != nil {
+			fatal(err)
+		}
+		fmt.Printf("ITU-R BS.1770-4 analysis complete for %s: %d tracks analyzed, %d clipped, %d DRM-encrypted.\n",
+			st.Slug, tracks, clipped, encrypted)
+
+	case "quarantined":
+		fs := flag.NewFlagSet("library quarantined", flag.ExitOnError)
+		dataDir := fs.String("data-dir", "/var/db/shostakovich", "Data directory")
+		slug := fs.String("station", "", "Station slug")
+		_ = fs.Parse(args[1:])
+
+		store, err := state.Open(*dataDir, "localhost")
+		if err != nil {
+			fatal(err)
+		}
+		list, err := store.ListFlaggedAndQuarantinedMedia(*slug)
+		if err != nil {
+			fatal(err)
+		}
+		for _, m := range list {
+			status := "CLIPPED WARNING"
+			if m.IsEncrypted {
+				status = "ENCRYPTED (CANNOT PLAY)"
+			} else if m.ClippedPlayCount >= 2 {
+				status = "QUARANTINED (>=2 AIRINGS)"
+			}
+			fmt.Printf("%-26s peak=%+.1f dBTP plays=%d/2 %s\n", status, m.TruePeakDBFS, m.ClippedPlayCount, m.RelativePath)
+		}
+
+	default:
+		fmt.Println("Usage: shostakovich library <scan|analyze|quarantined> --station <slug>")
+		os.Exit(1)
 	}
 }
 
@@ -430,6 +507,145 @@ func parseDaysMask(s string) uint8 {
 	return mask
 }
 
+func runDSPSubcommand(args []string) {
+	fs := flag.NewFlagSet("dsp", flag.ExitOnError)
+	dataDir := fs.String("data-dir", "/var/db/shostakovich", "Data directory")
+	runtimeDir := fs.String("runtime-dir", "/var/run/shostakovich", "Runtime directory")
+	slug := fs.String("station", "", "Station slug")
+	preset := fs.String("preset", "classical", "Broadcast DSP preset (classical, general_radio, talk_podcast)")
+	shareEnc := fs.Bool("share-encoders", false, "Share identical codec+bitrate encoders across outputs")
+	recordDJ := fs.Bool("record-dj", false, "Record Live DJ broadcasts to MP3")
+	crossfadeMs := fs.Uint("dj-crossfade-ms", 1200, "Equal-power Live DJ takeover/return crossfade in ms")
+	_ = fs.Parse(args)
+
+	store, err := state.Open(*dataDir, "localhost")
+	if err != nil {
+		fatal(err)
+	}
+	st, err := store.UpdateBroadcastSettings(*slug, *preset, *shareEnc, *recordDJ, uint32(*crossfadeMs))
+	if err != nil {
+		fatal(err)
+	}
+	if err := web.MaterializeAndPushStation(store, *st, *runtimeDir); err != nil {
+		fatal(err)
+	}
+	fmt.Printf("Updated station %s DSP: preset=%s share_encoders=%v record_live_dj=%v dj_crossfade_ms=%d\n",
+		st.Slug, st.DSPPreset, st.ShareEncoders, st.RecordLiveDJ, st.DJCrossfadeMs)
+}
+
+func runDJSubcommand(args []string) {
+	if len(args) == 0 {
+		fmt.Println("Usage: shostakovich dj <list|add> [flags]")
+		os.Exit(1)
+	}
+	switch args[0] {
+	case "list":
+		fs := flag.NewFlagSet("dj list", flag.ExitOnError)
+		dataDir := fs.String("data-dir", "/var/db/shostakovich", "Data directory")
+		slug := fs.String("station", "", "Station slug")
+		_ = fs.Parse(args[1:])
+		store, err := state.Open(*dataDir, "localhost")
+		if err != nil {
+			fatal(err)
+		}
+		accts, err := store.ListDJAccountsRedacted(*slug)
+		if err != nil {
+			fatal(err)
+		}
+		for _, a := range accts {
+			fmt.Printf("%-20s (%s)\n", a.Username, a.DisplayName)
+		}
+
+	case "add":
+		fs := flag.NewFlagSet("dj add", flag.ExitOnError)
+		dataDir := fs.String("data-dir", "/var/db/shostakovich", "Data directory")
+		runtimeDir := fs.String("runtime-dir", "/var/run/shostakovich", "Runtime directory")
+		slug := fs.String("station", "", "Station slug")
+		user := fs.String("username", "", "DJ streamer username")
+		pass := fs.String("password", "", "DJ streamer password (min 8 chars)")
+		name := fs.String("name", "", "DJ public display name")
+		_ = fs.Parse(args[1:])
+		store, err := state.Open(*dataDir, "localhost")
+		if err != nil {
+			fatal(err)
+		}
+		st, err := store.UpsertDJAccount(*slug, *user, *pass, *name)
+		if err != nil {
+			fatal(err)
+		}
+		if err := web.MaterializeAndPushStation(store, *st, *runtimeDir); err != nil {
+			fatal(err)
+		}
+		fmt.Printf("Saved Live DJ account %q on station %s (loopback ingress port %d).\n",
+			*user, st.Slug, st.DJLoopbackPort)
+
+	default:
+		fmt.Println("Usage: shostakovich dj <list|add> [flags]")
+		os.Exit(1)
+	}
+}
+
+func runLuaSubcommand(args []string) {
+	if len(args) == 0 {
+		fmt.Println("Usage: shostakovich lua <list|set> [flags]")
+		os.Exit(1)
+	}
+	switch args[0] {
+	case "list":
+		fs := flag.NewFlagSet("lua list", flag.ExitOnError)
+		dataDir := fs.String("data-dir", "/var/db/shostakovich", "Data directory")
+		slug := fs.String("station", "", "Station slug")
+		_ = fs.Parse(args[1:])
+		store, err := state.Open(*dataDir, "localhost")
+		if err != nil {
+			fatal(err)
+		}
+		st, err := store.GetStation(*slug)
+		if err != nil {
+			fatal(err)
+		}
+		for _, h := range st.LuaHooks {
+			fmt.Printf("%-15s enabled=%-5v bytes=%d\n", h.Slot, h.IsEnabled, len(h.ScriptSource))
+		}
+
+	case "set":
+		fs := flag.NewFlagSet("lua set", flag.ExitOnError)
+		dataDir := fs.String("data-dir", "/var/db/shostakovich", "Data directory")
+		runtimeDir := fs.String("runtime-dir", "/var/run/shostakovich", "Runtime directory")
+		slug := fs.String("station", "", "Station slug")
+		slot := fs.String("slot", "main", "Hook slot (top, pre_playlists, pre_live, pre_crossfade, main, bottom)")
+		enabled := fs.Bool("enabled", true, "Enable or disable hook slot")
+		scriptFile := fs.String("file", "", "Path to Lua 5.4 script file")
+		inline := fs.String("code", "", "Inline Lua 5.4 script snippet")
+		_ = fs.Parse(args[1:])
+
+		code := *inline
+		if *scriptFile != "" {
+			raw, err := os.ReadFile(*scriptFile)
+			if err != nil {
+				fatal(err)
+			}
+			code = string(raw)
+		}
+		store, err := state.Open(*dataDir, "localhost")
+		if err != nil {
+			fatal(err)
+		}
+		st, err := store.UpsertLuaHook(*slug, *slot, *enabled, code)
+		if err != nil {
+			fatal(err)
+		}
+		if err := web.MaterializeAndPushStation(store, *st, *runtimeDir); err != nil {
+			fatal(err)
+		}
+		fmt.Printf("Saved Lua 5.4 hook slot [%s] (enabled=%v) on station %s.\n", *slot, *enabled, st.Slug)
+
+	default:
+		fmt.Println("Usage: shostakovich lua <list|set> [flags]")
+		os.Exit(1)
+	}
+}
+
 func runStorageSubcommand(args []string) {
 	if len(args) == 0 {
 		fmt.Println("Usage: shostakovich storage <list|create|verify> [flags]")
@@ -525,11 +741,16 @@ func printUsage() {
 	fmt.Println("  station create    Create a station and render portless nginx + loopback Icecast configs")
 	fmt.Println("  station list      List configured stations and their portless stream URLs")
 	fmt.Println("  library scan      Inspect Storage -> Artist -> Album Folder -> Multi-Disc Tracks")
+	fmt.Println("  library analyze   Measure ITU-R BS.1770-4 track & album LUFS, True Peak, and clipping")
+	fmt.Println("  library quarantined List DRM-encrypted and digitally clipped / quarantined files")
 	fmt.Println("  playlist list     List Broadcast-Unit playlists, modes, priorities, and schedules")
 	fmt.Println("  playlist create   Create/update a Track/Album Shuffle playlist with scopes & recurrence")
 	fmt.Println("  queue next        Queue an album or track after the active Broadcast Unit completes")
 	fmt.Println("  queue skip-track  Skip current track (advances within active album)")
 	fmt.Println("  queue skip-album  Explicitly interrupt active album and advance to next Broadcast Unit")
+	fmt.Println("  dsp               Configure open broadcast DSP preset, encoder sharing, and DJ recording")
+	fmt.Println("  dj list|add       Manage Live DJ streamer accounts (Icecast SOURCE / HTTP PUT)")
+	fmt.Println("  lua list|set      Manage sandboxed Lua 5.4 hook slots (top..bottom)")
 	fmt.Println("  storage list      List named Storage Locations and mount-sentinel health")
 	fmt.Println("  storage create    Register and verify an in-jail, off-jail, SFTP, or WebDAV location")
 	fmt.Println("  storage verify    Verify mount sentinels and remote reachability across all locations")

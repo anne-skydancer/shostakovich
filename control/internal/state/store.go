@@ -83,6 +83,33 @@ type HLSVariantConfig struct {
 	BitrateKbps uint16 `json:"bitrate_kbps"`
 }
 
+// DJAccount authorizes a live streamer over Icecast SOURCE or HTTP PUT.
+type DJAccount struct {
+	Username    string `json:"username"`
+	Password    string `json:"password,omitempty"`
+	DisplayName string `json:"display_name"`
+}
+
+// LuaHookConfig stores one of the 6 ordered Lua 5.4 station hook slots.
+type LuaHookConfig struct {
+	Slot         string `json:"slot"` // "top", "pre_playlists", "pre_live", "pre_crossfade", "main", "bottom"
+	IsEnabled    bool   `json:"is_enabled"`
+	ScriptSource string `json:"script_source"`
+}
+
+// MediaAnalysisEntry caches offline ITU-R BS.1770-4 track/album loudness, true-peak,
+// DRM flag, and 2-play digital-clipping quarantine counters per relative track path.
+type MediaAnalysisEntry struct {
+	RelativePath        string   `json:"relative_path"`
+	IntegratedLUFS      *float32 `json:"integrated_lufs,omitempty"`
+	AlbumIntegratedLUFS *float32 `json:"album_integrated_lufs,omitempty"`
+	TruePeakDBFS        float32  `json:"true_peak_dbfs"`
+	DurationFrames48k   uint64   `json:"duration_frames_48k"`
+	IsClipped           bool     `json:"is_clipped"`
+	IsEncrypted         bool     `json:"is_encrypted"`
+	ClippedPlayCount    uint16   `json:"clipped_play_count"`
+}
+
 type QueuedTrack struct {
 	MediaID          uint64   `json:"media_id"`
 	FilePath         string   `json:"file_path"`
@@ -104,11 +131,18 @@ type EngineSnapshot struct {
 	StationGenre          string                 `json:"station_genre"`
 	PublicHost            string                 `json:"public_host"`
 	IcecastLoopbackPort   uint16                 `json:"icecast_loopback_port"`
+	DJLoopbackPort        uint16                 `json:"dj_loopback_port"`
 	IcecastSourceUser     string                 `json:"icecast_source_user"`
 	IcecastSourcePassword string                 `json:"icecast_source_password"`
 	DSPPreset             string                 `json:"dsp_preset"`
 	TargetLUFS            float32                `json:"target_lufs"`
 	ShareEncoders         bool                   `json:"share_encoders"`
+	DJAccounts            []DJAccount            `json:"dj_accounts"`
+	DJCrossfadeMs         uint32                 `json:"dj_crossfade_ms"`
+	DJReconnectGraceMs    uint32                 `json:"dj_reconnect_grace_ms"`
+	RecordLiveDJ          bool                   `json:"record_live_dj"`
+	RecordingsDir         string                 `json:"recordings_dir"`
+	LuaHooks              []LuaHookConfig        `json:"lua_hooks"`
 	Mounts                []MountConfig          `json:"mounts"`
 	EnableHLS             bool                   `json:"enable_hls"`
 	HLSSegmentLengthSec   uint16                 `json:"hls_segment_length_sec"`
@@ -134,6 +168,12 @@ type Station struct {
 	IcecastAdminPassword  string                        `json:"-"`
 	DSPPreset             string                        `json:"dsp_preset"`
 	ShareEncoders         bool                          `json:"share_encoders"`
+	RecordLiveDJ          bool                          `json:"record_live_dj"`
+	DJCrossfadeMs         uint32                        `json:"dj_crossfade_ms"`
+	DJReconnectGraceMs    uint32                        `json:"dj_reconnect_grace_ms"`
+	DJAccounts            []DJAccount                   `json:"-"`
+	LuaHooks              []LuaHookConfig               `json:"lua_hooks,omitempty"`
+	MediaAnalysis         map[string]MediaAnalysisEntry `json:"media_analysis,omitempty"`
 	EnableHLS             bool                          `json:"enable_hls"`
 	HLSSegmentLengthSec   uint16                        `json:"hls_segment_length_sec"`
 	HLSSegmentsInPlaylist uint16                        `json:"hls_segments_in_playlist"`
@@ -145,11 +185,12 @@ type Station struct {
 	CreatedAt             time.Time                     `json:"created_at"`
 }
 
-// PersistedStation carries Icecast secrets on disk (mode 0600) while keeping them redacted from API responses.
+// PersistedStation carries Icecast and DJ secrets on disk (mode 0600) while keeping them redacted from API responses.
 type persistedStation struct {
 	Station
-	SourcePassword string `json:"source_password"`
-	AdminPassword  string `json:"admin_password"`
+	SourcePassword string      `json:"source_password"`
+	AdminPassword  string      `json:"admin_password"`
+	DJSecrets      []DJAccount `json:"dj_secrets,omitempty"`
 }
 
 type persistedLocation struct {
@@ -200,6 +241,7 @@ func Open(dataDir string, defaultPublicHost string) (*Store, error) {
 		for i := range s.data.Stations {
 			s.data.Stations[i].Station.IcecastSourcePassword = s.data.Stations[i].SourcePassword
 			s.data.Stations[i].Station.IcecastAdminPassword = s.data.Stations[i].AdminPassword
+			s.data.Stations[i].Station.DJAccounts = s.data.Stations[i].DJSecrets
 		}
 		for i := range s.data.StorageLocations {
 			s.data.StorageLocations[i].StorageLocation.Remote = s.data.StorageLocations[i].RemoteSecrets
@@ -275,6 +317,7 @@ func (s *Store) AttachPostgres(ctx context.Context, conn *sql.DB) error {
 			for i := range s.data.Stations {
 				s.data.Stations[i].Station.IcecastSourcePassword = s.data.Stations[i].SourcePassword
 				s.data.Stations[i].Station.IcecastAdminPassword = s.data.Stations[i].AdminPassword
+				s.data.Stations[i].Station.DJAccounts = s.data.Stations[i].DJSecrets
 			}
 			for i := range s.data.StorageLocations {
 				s.data.StorageLocations[i].StorageLocation.Remote = s.data.StorageLocations[i].RemoteSecrets
@@ -593,6 +636,9 @@ func (s *Store) CreateStation(in CreateStationInput) (*Station, error) {
 		IcecastAdminPassword:  admPass,
 		DSPPreset:             preset,
 		ShareEncoders:         false,
+		RecordLiveDJ:          false,
+		DJCrossfadeMs:         1200,
+		DJReconnectGraceMs:    3000,
 		EnableHLS:             in.EnableHLS,
 		HLSSegmentLengthSec:   4,
 		HLSSegmentsInPlaylist: 5,
@@ -676,16 +722,256 @@ func (s *Store) GetStation(slug string) (*Station, error) {
 	return nil, ErrStationNotFound
 }
 
-// ScanStationCatalog inspects Storage -> Artist -> Album Folder -> Ordered Tracks for a station.
+// ScanStationCatalog inspects Storage -> Artist -> Album Folder -> Ordered Tracks for a station,
+// overlaying any cached offline BS.1770 loudness, DRM, and clipping measurements.
 func (s *Store) ScanStationCatalog(slug string) (*playlist.LibraryCatalog, error) {
 	st, err := s.GetStation(slug)
 	if err != nil {
 		return nil, err
 	}
+	cat := scanAndOverlayCatalog(*st)
+	return &cat, nil
+}
+
+func scanAndOverlayCatalog(st Station) playlist.LibraryCatalog {
 	cat := playlist.ScanLibraryHierarchy([]playlist.StorageRoot{
 		{Name: "default", Path: st.MediaDir},
 	})
-	return &cat, nil
+	if len(st.MediaAnalysis) == 0 {
+		return cat
+	}
+	for i := range cat.Albums {
+		for j := range cat.Albums[i].Tracks {
+			trk := &cat.Albums[i].Tracks[j]
+			if m, ok := st.MediaAnalysis[trk.RelativePath]; ok {
+				trk.TrackLUFS = m.IntegratedLUFS
+				trk.AlbumLUFS = m.AlbumIntegratedLUFS
+				trk.IsClipped = m.IsClipped
+				trk.IsEncrypted = trk.IsEncrypted || m.IsEncrypted
+				trk.ClippedPlayCount = m.ClippedPlayCount
+				if cat.Albums[i].AlbumLUFS == nil && m.AlbumIntegratedLUFS != nil {
+					cat.Albums[i].AlbumLUFS = m.AlbumIntegratedLUFS
+				}
+			}
+		}
+	}
+	return cat
+}
+
+var validLuaSlots = map[string]bool{
+	"top":           true,
+	"pre_playlists": true,
+	"pre_live":      true,
+	"pre_crossfade": true,
+	"main":          true,
+	"bottom":        true,
+}
+
+// UpsertDJAccount creates or updates a Live DJ streamer account on a station.
+func (s *Store) UpsertDJAccount(stationSlug, username, password, displayName string) (*Station, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	idx := s.findStationIndexLocked(stationSlug)
+	if idx < 0 {
+		return nil, ErrStationNotFound
+	}
+	user := strings.TrimSpace(username)
+	if user == "" || len(password) < 8 {
+		return nil, errors.New("state: DJ username required and password must be at least 8 characters")
+	}
+	disp := strings.TrimSpace(displayName)
+	if disp == "" {
+		disp = user
+	}
+
+	ps := &s.data.Stations[idx]
+	acct := DJAccount{Username: user, Password: password, DisplayName: disp}
+	replaced := false
+	for i := range ps.DJSecrets {
+		if strings.EqualFold(ps.DJSecrets[i].Username, user) {
+			ps.DJSecrets[i] = acct
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		ps.DJSecrets = append(ps.DJSecrets, acct)
+	}
+	ps.Station.DJAccounts = ps.DJSecrets
+	if err := s.saveLocked(); err != nil {
+		return nil, err
+	}
+	stCopy := ps.Station
+	return &stCopy, nil
+}
+
+// ListDJAccountsRedacted returns a station's DJ streamer accounts with passwords stripped.
+func (s *Store) ListDJAccountsRedacted(stationSlug string) ([]DJAccount, error) {
+	st, err := s.GetStation(stationSlug)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]DJAccount, len(st.DJAccounts))
+	for i, a := range st.DJAccounts {
+		out[i] = DJAccount{Username: a.Username, DisplayName: a.DisplayName}
+	}
+	return out, nil
+}
+
+// UpsertLuaHook saves one of the 6 ordered Lua 5.4 hook slots on a station.
+func (s *Store) UpsertLuaHook(stationSlug, slot string, isEnabled bool, scriptSource string) (*Station, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	idx := s.findStationIndexLocked(stationSlug)
+	if idx < 0 {
+		return nil, ErrStationNotFound
+	}
+	cleanSlot := strings.ToLower(strings.TrimSpace(slot))
+	if !validLuaSlots[cleanSlot] {
+		return nil, fmt.Errorf("state: unknown lua hook slot %q (expected top, pre_playlists, pre_live, pre_crossfade, main, bottom)", slot)
+	}
+
+	st := &s.data.Stations[idx].Station
+	hook := LuaHookConfig{Slot: cleanSlot, IsEnabled: isEnabled, ScriptSource: scriptSource}
+	replaced := false
+	for i := range st.LuaHooks {
+		if st.LuaHooks[i].Slot == cleanSlot {
+			st.LuaHooks[i] = hook
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		st.LuaHooks = append(st.LuaHooks, hook)
+	}
+	if err := s.saveLocked(); err != nil {
+		return nil, err
+	}
+	stCopy := *st
+	return &stCopy, nil
+}
+
+// UpdateBroadcastSettings updates a station's open broadcast DSP preset, encoder-sharing
+// toggle, live DJ recording flag, and DJ takeover crossfade duration.
+func (s *Store) UpdateBroadcastSettings(stationSlug, dspPreset string, shareEncoders, recordLiveDJ bool, djCrossfadeMs uint32) (*Station, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	idx := s.findStationIndexLocked(stationSlug)
+	if idx < 0 {
+		return nil, ErrStationNotFound
+	}
+	st := &s.data.Stations[idx].Station
+	if dspPreset != "" {
+		switch dspPreset {
+		case "classical", "general_radio", "talk_podcast", "custom":
+			st.DSPPreset = dspPreset
+		default:
+			return nil, fmt.Errorf("state: unknown dsp_preset %q", dspPreset)
+		}
+	}
+	st.ShareEncoders = shareEncoders
+	st.RecordLiveDJ = recordLiveDJ
+	if djCrossfadeMs > 0 {
+		st.DJCrossfadeMs = djCrossfadeMs
+	}
+	if err := s.saveLocked(); err != nil {
+		return nil, err
+	}
+	stCopy := *st
+	return &stCopy, nil
+}
+
+// ApplyLibraryAnalysisReport ingests the JSON report produced by
+// `shostakovich-engine --analyze-library <media-dir>`, preserving existing
+// clipped_play_count counters across re-scans.
+func (s *Store) ApplyLibraryAnalysisReport(stationSlug string, reportJSON []byte) (tracksCount, clippedCount, encryptedCount int, err error) {
+	var parsed struct {
+		Albums []struct {
+			RelativeDir         string   `json:"relative_dir"`
+			AlbumIntegratedLUFS *float32 `json:"album_integrated_lufs"`
+			Tracks              []struct {
+				RelativePath      string   `json:"relative_path"`
+				IntegratedLUFS    *float32 `json:"integrated_lufs"`
+				TruePeakDBFS      float32  `json:"true_peak_dbfs"`
+				DurationFrames48k uint64   `json:"duration_frames_48k"`
+				IsClipped         bool     `json:"is_clipped"`
+				IsEncrypted       bool     `json:"is_encrypted"`
+			} `json:"tracks"`
+		} `json:"albums"`
+	}
+	if err := json.Unmarshal(reportJSON, &parsed); err != nil {
+		return 0, 0, 0, fmt.Errorf("parse engine loudness report: %w", err)
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	idx := s.findStationIndexLocked(stationSlug)
+	if idx < 0 {
+		return 0, 0, 0, ErrStationNotFound
+	}
+	st := &s.data.Stations[idx].Station
+	if st.MediaAnalysis == nil {
+		st.MediaAnalysis = make(map[string]MediaAnalysisEntry)
+	}
+
+	for _, alb := range parsed.Albums {
+		for _, trk := range alb.Tracks {
+			prev := st.MediaAnalysis[trk.RelativePath]
+			st.MediaAnalysis[trk.RelativePath] = MediaAnalysisEntry{
+				RelativePath:        trk.RelativePath,
+				IntegratedLUFS:      trk.IntegratedLUFS,
+				AlbumIntegratedLUFS: alb.AlbumIntegratedLUFS,
+				TruePeakDBFS:        trk.TruePeakDBFS,
+				DurationFrames48k:   trk.DurationFrames48k,
+				IsClipped:           trk.IsClipped,
+				IsEncrypted:         trk.IsEncrypted,
+				ClippedPlayCount:    prev.ClippedPlayCount,
+			}
+			tracksCount++
+			if trk.IsClipped {
+				clippedCount++
+			}
+			if trk.IsEncrypted {
+				encryptedCount++
+			}
+		}
+	}
+
+	if err := s.saveLocked(); err != nil {
+		return 0, 0, 0, err
+	}
+	return tracksCount, clippedCount, encryptedCount, nil
+}
+
+// ListFlaggedAndQuarantinedMedia returns all DRM-encrypted ("encrypted, cannot play") and
+// digitally clipped tracks (including >=2-play quarantined files) for operator review.
+func (s *Store) ListFlaggedAndQuarantinedMedia(stationSlug string) ([]MediaAnalysisEntry, error) {
+	st, err := s.GetStation(stationSlug)
+	if err != nil {
+		return nil, err
+	}
+	var out []MediaAnalysisEntry
+	for _, m := range st.MediaAnalysis {
+		if m.IsEncrypted || m.IsClipped {
+			out = append(out, m)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].RelativePath < out[j].RelativePath })
+	return out, nil
+}
+
+func (s *Store) findStationIndexLocked(slug string) int {
+	clean := strings.ToLower(strings.TrimSpace(slug))
+	for i := range s.data.Stations {
+		if s.data.Stations[i].Slug == clean {
+			return i
+		}
+	}
+	return -1
 }
 
 // UpsertPlaylist creates or updates a Broadcast-Unit playlist (matched case-insensitively by Name or ID)
@@ -854,9 +1140,7 @@ func (s *Store) BuildEngineSnapshotAt(st Station, now time.Time) EngineSnapshot 
 	pubHost := s.data.PublicHost
 	s.mu.RUnlock()
 
-	cat := playlist.ScanLibraryHierarchy([]playlist.StorageRoot{
-		{Name: "default", Path: st.MediaDir},
-	})
+	cat := scanAndOverlayCatalog(st)
 	pls := st.Playlists
 	if len(pls) == 0 {
 		mode := playlist.ModeTrackShuffle
@@ -886,6 +1170,15 @@ func (s *Store) BuildEngineSnapshotAt(st Station, now time.Time) EngineSnapshot 
 		}
 	}
 
+	djCrossfade := st.DJCrossfadeMs
+	if djCrossfade == 0 {
+		djCrossfade = 1200
+	}
+	djGrace := st.DJReconnectGraceMs
+	if djGrace == 0 {
+		djGrace = 3000
+	}
+
 	return EngineSnapshot{
 		StationSlug:           st.Slug,
 		StationName:           st.Name,
@@ -893,11 +1186,18 @@ func (s *Store) BuildEngineSnapshotAt(st Station, now time.Time) EngineSnapshot 
 		StationGenre:          st.Genre,
 		PublicHost:            pubHost,
 		IcecastLoopbackPort:   st.IcecastLoopbackPort,
+		DJLoopbackPort:        st.DJLoopbackPort,
 		IcecastSourceUser:     "source",
 		IcecastSourcePassword: st.IcecastSourcePassword,
 		DSPPreset:             st.DSPPreset,
 		TargetLUFS:            -18.0,
 		ShareEncoders:         st.ShareEncoders,
+		DJAccounts:            st.DJAccounts,
+		DJCrossfadeMs:         djCrossfade,
+		DJReconnectGraceMs:    djGrace,
+		RecordLiveDJ:          st.RecordLiveDJ,
+		RecordingsDir:         st.RecordingsDir,
+		LuaHooks:              st.LuaHooks,
 		Mounts:                st.Mounts,
 		EnableHLS:             st.EnableHLS,
 		HLSSegmentLengthSec:   st.HLSSegmentLengthSec,

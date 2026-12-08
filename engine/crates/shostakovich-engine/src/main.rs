@@ -7,9 +7,14 @@
 //! Runs autonomously from `<runtime-dir>/stations/<slug>/snapshot.json` and
 //! crash-resilient `<runtime-dir>/stations/<slug>/cursor.json` while accepting live
 //! control updates (`engine.ping`, `engine.apply_snapshot`, `engine.queue_next`,
-//! `engine.skip_track`, `engine.skip_unit`, `engine.shutdown_graceful`) over
-//! `<runtime-dir>/stations/<slug>/engine.sock`.
+//! `engine.skip_track`, `engine.skip_unit`, `engine.validate_lua`, `engine.shutdown_graceful`)
+//! over `<runtime-dir>/stations/<slug>/engine.sock`.
 
+mod analyzer;
+mod livedj;
+
+use analyzer::analyze_library_directory;
+use livedj::{LiveDjBridge, LiveDjCrossfader, spawn_loopback_dj_listener};
 use shostakovich_codecs::decoder::decode_file_to_48k_stereo;
 use shostakovich_codecs::encoders::{
     HlsVariantPackager, OxiVorbisStreamEncoder, RustyMp3StreamEncoder,
@@ -17,15 +22,19 @@ use shostakovich_codecs::encoders::{
 };
 use shostakovich_codecs::icecast::{IcecastMountConfig, IcecastSourceClient};
 use shostakovich_codecs::{AudioEncoder, OutputCodec};
+use shostakovich_dsp::processor::{BroadcastDspConfig, BroadcastProcessor};
 use shostakovich_dsp::{
     DspPreset, ENGINE_CHANNELS, ENGINE_SAMPLE_RATE_HZ, RENDER_QUANTUM_FRAMES, TrackEligibility,
-    apply_gain_and_ceiling_in_place, compute_static_gain_linear, evaluate_track_eligibility,
+    compute_static_gain_linear, evaluate_track_eligibility,
 };
 use shostakovich_ipc::{
     BroadcastUnit, IPC_PROTOCOL_VERSION, JsonRpcRequest, JsonRpcResponse, PlaybackCursorState,
     QueuedTrack, StationSnapshot, read_frame, write_frame,
 };
-use shostakovich_lua::LuaSandboxLimits;
+use shostakovich_lua::{
+    LuaAsyncWorker, LuaHookScript, LuaSandboxLimits, LuaStationRuntime, LuaTrackContext,
+    LuaWorkerEvent,
+};
 use std::collections::VecDeque;
 use std::env;
 use std::fs;
@@ -37,16 +46,18 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// Shared control bridge between the Unix-socket IPC thread and the real-time `48 kHz` render loop.
+/// Shared control bridge between the Unix-socket IPC thread, Live DJ listener,
+/// and the real-time `48 kHz` render loop.
 pub struct EngineSharedState {
     pub snapshot: Mutex<Arc<StationSnapshot>>,
     pub manual_next_units: Mutex<VecDeque<BroadcastUnit>>,
+    pub dj_bridge: Arc<LiveDjBridge>,
     pub aired_track_titles_for_test: Mutex<Vec<String>>,
     pub snapshot_revision: AtomicU64,
     pub samples_rendered_48k: AtomicU64,
     pub skip_track_requested: AtomicBool,
     pub skip_unit_requested: AtomicBool,
-    pub shutdown_requested: AtomicBool,
+    pub shutdown_requested: Arc<AtomicBool>,
     pub runtime_station_dir: PathBuf,
 }
 
@@ -55,12 +66,13 @@ impl EngineSharedState {
         Self {
             snapshot: Mutex::new(Arc::new(initial)),
             manual_next_units: Mutex::new(VecDeque::new()),
+            dj_bridge: Arc::new(LiveDjBridge::new()),
             aired_track_titles_for_test: Mutex::new(Vec::new()),
             snapshot_revision: AtomicU64::new(1),
             samples_rendered_48k: AtomicU64::new(0),
             skip_track_requested: AtomicBool::new(false),
             skip_unit_requested: AtomicBool::new(false),
-            shutdown_requested: AtomicBool::new(false),
+            shutdown_requested: Arc::new(AtomicBool::new(false)),
             runtime_station_dir,
         }
     }
@@ -82,6 +94,7 @@ pub fn handle_rpc_request(state: &EngineSharedState, req: JsonRpcRequest) -> Jso
                     "station_slug": snap.station_slug,
                     "samples_rendered_48k": state.samples_rendered_48k.load(Ordering::Relaxed),
                     "dsp_preset": snap.dsp_preset,
+                    "share_encoders": snap.share_encoders,
                     "mounts": snap.mounts.len(),
                     "enable_hls": snap.enable_hls,
                     "planned_units": snap.effective_units().len(),
@@ -91,6 +104,19 @@ pub fn handle_rpc_request(state: &EngineSharedState, req: JsonRpcRequest) -> Jso
         }
         "engine.apply_snapshot" => match serde_json::from_value::<StationSnapshot>(req.params) {
             Ok(new_snap) => {
+                // Validate any enabled Lua hooks in a staging VM before activating!
+                if new_snap.lua_hooks.iter().any(|h| h.is_enabled) {
+                    if let Err(lua_err) = LuaStationRuntime::validate_staging(
+                        &new_snap.lua_hooks,
+                        LuaSandboxLimits::default(),
+                    ) {
+                        return JsonRpcResponse::err(
+                            req.id,
+                            -32002,
+                            format!("lua staging validation rejected snapshot: {lua_err}"),
+                        );
+                    }
+                }
                 if let Err(e) = write_atomic_json(
                     &state.runtime_station_dir.join("snapshot.json"),
                     &new_snap,
@@ -106,6 +132,13 @@ pub fn handle_rpc_request(state: &EngineSharedState, req: JsonRpcRequest) -> Jso
                 JsonRpcResponse::ok(req.id, serde_json::json!({ "applied_revision": rev }))
             }
             Err(e) => JsonRpcResponse::err(req.id, -32602, format!("invalid snapshot: {e}")),
+        },
+        "engine.validate_lua" => match serde_json::from_value::<Vec<LuaHookScript>>(req.params) {
+            Ok(hooks) => match LuaStationRuntime::validate_staging(&hooks, LuaSandboxLimits::default()) {
+                Ok(()) => JsonRpcResponse::ok(req.id, serde_json::json!({ "valid": true })),
+                Err(e) => JsonRpcResponse::err(req.id, -32002, e),
+            },
+            Err(e) => JsonRpcResponse::err(req.id, -32602, format!("invalid lua hooks array: {e}")),
         },
         "engine.queue_next" => match serde_json::from_value::<BroadcastUnit>(req.params) {
             Ok(unit) => {
@@ -158,6 +191,7 @@ fn output_topology_changed(old: &StationSnapshot, new: &StationSnapshot) -> bool
     old.icecast_loopback_port != new.icecast_loopback_port
         || old.icecast_source_user != new.icecast_source_user
         || old.icecast_source_password != new.icecast_source_password
+        || old.share_encoders != new.share_encoders
         || old.mounts != new.mounts
         || old.enable_hls != new.enable_hls
         || old.hls_segment_length_sec != new.hls_segment_length_sec
@@ -166,28 +200,61 @@ fn output_topology_changed(old: &StationSnapshot, new: &StationSnapshot) -> bool
         || old.hls_variants != new.hls_variants
 }
 
-struct ActiveMountOutput {
+struct EncoderSlot {
     codec: OutputCodec,
     bitrate_kbps: u16,
     encoder: Option<Box<dyn AudioEncoder>>,
+    encoded_packet: Vec<u8>,
+}
+
+struct MountConsumer {
+    encoder_slot_idx: usize,
     client: IcecastSourceClient,
 }
 
+/// Output fanout graph supporting both isolated per-mount encoders (`share_encoders == false`)
+/// and deduplicated shared encoders (`share_encoders == true`).
 struct OutputGraph {
-    mounts: Vec<ActiveMountOutput>,
+    encoder_slots: Vec<EncoderSlot>,
+    mounts: Vec<MountConsumer>,
     hls_packagers: Vec<HlsVariantPackager>,
 }
 
 impl OutputGraph {
     fn build(snap: &StationSnapshot, station_dir: &Path) -> Self {
-        let mut mounts = Vec::new();
+        let mut encoder_slots: Vec<EncoderSlot> = Vec::new();
+        let mut mounts: Vec<MountConsumer> = Vec::new();
+
         for m in snap.mounts.iter().filter(|m| m.enable_autodj) {
-            let encoder: Option<Box<dyn AudioEncoder>> = match m.format {
-                OutputCodec::Mp3 => Some(Box::new(RustyMp3StreamEncoder::new(m.bitrate_kbps))),
-                OutputCodec::OggVorbis => OxiVorbisStreamEncoder::new(m.bitrate_kbps)
-                    .ok()
-                    .map(|e| Box::new(e) as Box<dyn AudioEncoder>),
-                OutputCodec::AacLc => None,
+            let slot_idx = if snap.share_encoders {
+                encoder_slots
+                    .iter()
+                    .position(|s| s.codec == m.format && s.bitrate_kbps == m.bitrate_kbps)
+            } else {
+                None
+            };
+
+            let encoder_slot_idx = match slot_idx {
+                Some(existing_idx) => existing_idx,
+                None => {
+                    let encoder: Option<Box<dyn AudioEncoder>> = match m.format {
+                        OutputCodec::Mp3 => {
+                            Some(Box::new(RustyMp3StreamEncoder::new(m.bitrate_kbps)))
+                        }
+                        OutputCodec::OggVorbis => OxiVorbisStreamEncoder::new(m.bitrate_kbps)
+                            .ok()
+                            .map(|e| Box::new(e) as Box<dyn AudioEncoder>),
+                        OutputCodec::AacLc => None,
+                    };
+                    let idx = encoder_slots.len();
+                    encoder_slots.push(EncoderSlot {
+                        codec: m.format,
+                        bitrate_kbps: m.bitrate_kbps,
+                        encoder,
+                        encoded_packet: Vec::with_capacity(4096),
+                    });
+                    idx
+                }
             };
 
             let client = IcecastSourceClient::new(IcecastMountConfig {
@@ -205,10 +272,8 @@ impl OutputGraph {
                 bitrate_kbps: m.bitrate_kbps,
             });
 
-            mounts.push(ActiveMountOutput {
-                codec: m.format,
-                bitrate_kbps: m.bitrate_kbps,
-                encoder,
+            mounts.push(MountConsumer {
+                encoder_slot_idx,
                 client,
             });
         }
@@ -238,47 +303,48 @@ impl OutputGraph {
         }
 
         Self {
+            encoder_slots,
             mounts,
             hls_packagers,
         }
     }
 
-    fn announce_track(&self, track: Option<&QueuedTrack>) {
-        let label = match track {
-            Some(t) if !t.artist.is_empty() => format!("{} - {}", t.artist, t.title),
-            Some(t) => t.title.clone(),
-            None => "Station Standby".into(),
-        };
+    #[cfg(test)]
+    fn unique_encoder_slot_count(&self) -> usize {
+        self.encoder_slots.len()
+    }
+
+    fn announce_label(&self, label: &str) {
         for m in &self.mounts {
-            let _ = m.client.update_metadata(&label);
+            let _ = m.client.update_metadata(label);
         }
     }
 
     fn push_pcm_quantum(&mut self, pcm_48k_stereo: &[f32]) {
-        let mut encoded_buf = Vec::with_capacity(4096);
-        for m in &mut self.mounts {
-            encoded_buf.clear();
-            let ok = match m.codec {
+        // 1. Encode each unique EncoderSlot once per 24 ms quantum!
+        for slot in &mut self.encoder_slots {
+            slot.encoded_packet.clear();
+            match slot.codec {
                 OutputCodec::Mp3 | OutputCodec::OggVorbis => {
-                    if let Some(ref mut enc) = m.encoder {
-                        enc.encode_interleaved_f32(pcm_48k_stereo, &mut encoded_buf)
-                            .is_ok()
-                    } else {
-                        false
+                    if let Some(ref mut enc) = slot.encoder {
+                        let _ = enc.encode_interleaved_f32(pcm_48k_stereo, &mut slot.encoded_packet);
                     }
                 }
                 OutputCodec::AacLc => {
-                    match encode_aac_adts_chunk_via_ffmpeg(pcm_48k_stereo, m.bitrate_kbps) {
-                        Ok(adts) => {
-                            encoded_buf.extend_from_slice(&adts);
-                            true
-                        }
-                        Err(_) => false,
+                    if let Ok(adts) =
+                        encode_aac_adts_chunk_via_ffmpeg(pcm_48k_stereo, slot.bitrate_kbps)
+                    {
+                        slot.encoded_packet.extend_from_slice(&adts);
                     }
                 }
-            };
-            if ok && !encoded_buf.is_empty() {
-                let _ = m.client.send_bytes(&encoded_buf);
+            }
+        }
+
+        // 2. Fan out encoded bytes to every attached Icecast mount consumer!
+        for m in &mut self.mounts {
+            let pkt = &self.encoder_slots[m.encoder_slot_idx].encoded_packet;
+            if !pkt.is_empty() {
+                let _ = m.client.send_bytes(pkt);
             }
         }
 
@@ -289,13 +355,13 @@ impl OutputGraph {
 }
 
 /// Attempts to load the next playable track within `unit` starting at `start_idx`.
-/// Returns `(chosen_idx, gained_pcm_samples)` so intra-album transitions stitch
-/// sample-accurately with zero inter-movement gap.
+/// Returns `(chosen_idx, raw_48k_stereo_samples, static_gain_linear)` so intra-album
+/// transitions stitch sample-accurately ahead of the station's [`BroadcastProcessor`].
 fn load_next_playable_track_in_unit(
     snap: &StationSnapshot,
     unit: &BroadcastUnit,
     start_idx: usize,
-) -> Option<(usize, Vec<f32>)> {
+) -> Option<(usize, Vec<f32>, f32)> {
     let mut idx = start_idx;
     while idx < unit.tracks.len() {
         let candidate = &unit.tracks[idx];
@@ -311,7 +377,7 @@ fn load_next_playable_track_in_unit(
             TrackEligibility::Playable | TrackEligibility::PlayableClippedWarning { .. } => {}
         }
 
-        if let Ok(mut decoded) = decode_file_to_48k_stereo(Path::new(&candidate.file_path)) {
+        if let Ok(decoded) = decode_file_to_48k_stereo(Path::new(&candidate.file_path)) {
             if !decoded.samples_48k_stereo.is_empty() {
                 let gain = compute_static_gain_linear(
                     snap.dsp_preset,
@@ -319,13 +385,20 @@ fn load_next_playable_track_in_unit(
                     candidate.track_lufs,
                     candidate.album_lufs,
                 );
-                apply_gain_and_ceiling_in_place(&mut decoded.samples_48k_stereo, gain, 0.9885);
-                return Some((idx, decoded.samples_48k_stereo));
+                return Some((idx, decoded.samples_48k_stereo, gain));
             }
         }
         idx += 1;
     }
     None
+}
+
+fn build_processor_for_snapshot(snap: &StationSnapshot) -> BroadcastProcessor {
+    let cfg = snap
+        .dsp_config
+        .clone()
+        .unwrap_or_else(|| BroadcastDspConfig::for_preset(snap.dsp_preset));
+    BroadcastProcessor::new(cfg)
 }
 
 /// Runs the monotonic `48 kHz` real-time station render loop until `shutdown_requested` is set.
@@ -339,6 +412,11 @@ pub fn run_broadcast_loop(state: Arc<EngineSharedState>, max_quanta_for_test: Op
     let mut snap = state.snapshot.lock().expect("snapshot lock").clone();
     let mut planned_units = snap.effective_units();
     let mut outputs = OutputGraph::build(&snap, &state.runtime_station_dir);
+    let mut dsp_processor = build_processor_for_snapshot(&snap);
+    let mut dj_crossfader = LiveDjCrossfader::new(snap.dj_crossfade_ms);
+
+    let lua_worker = LuaAsyncWorker::spawn(snap.lua_hooks.clone(), LuaSandboxLimits::default());
+    let mut metadata_lua = LuaStationRuntime::new(&snap.lua_hooks, LuaSandboxLimits::default()).ok();
 
     // Crash / reboot recovery: restore committed active BroadcastUnit (e.g. Act III of Aida) if present!
     let restored = load_persisted_cursor(&state.runtime_station_dir);
@@ -354,9 +432,10 @@ pub fn run_broadcast_loop(state: Arc<EngineSharedState>, max_quanta_for_test: Op
 
     let mut current_pcm: Vec<f32> = Vec::new();
     let mut pcm_offset: usize = 0;
+    let mut current_static_gain: f32 = 1.0;
     let mut pause_samples_remaining: usize = 0;
+    let mut was_live_dj = false;
 
-    // Emit initial standby/status JSON immediately on boot
     let initial_np = snap.build_now_playing(
         None,
         state.samples_rendered_48k.load(Ordering::Relaxed),
@@ -384,6 +463,21 @@ pub fn run_broadcast_loop(state: Arc<EngineSharedState>, max_quanta_for_test: Op
             if output_topology_changed(&snap, &new_snap) {
                 outputs = OutputGraph::build(&new_snap, &state.runtime_station_dir);
             }
+            if snap.dsp_preset != new_snap.dsp_preset || snap.dsp_config != new_snap.dsp_config {
+                dsp_processor = build_processor_for_snapshot(&new_snap);
+            }
+            if snap.dj_crossfade_ms != new_snap.dj_crossfade_ms {
+                dj_crossfader = LiveDjCrossfader::new(new_snap.dj_crossfade_ms);
+            }
+            if snap.lua_hooks != new_snap.lua_hooks {
+                lua_worker
+                    .notify_nonblocking(LuaWorkerEvent::ReloadHooks(new_snap.lua_hooks.clone()));
+                if let Ok(new_lua) =
+                    LuaStationRuntime::new(&new_snap.lua_hooks, LuaSandboxLimits::default())
+                {
+                    metadata_lua = Some(new_lua);
+                }
+            }
             snap = new_snap;
             planned_units = snap.effective_units();
             unit_cursor = 0;
@@ -406,52 +500,50 @@ pub fn run_broadcast_loop(state: Arc<EngineSharedState>, max_quanta_for_test: Op
             );
         }
 
-        // Operator "Skip Track" advances to the next track inside the active unit.
         if state.skip_track_requested.swap(false, Ordering::AcqRel) {
             current_pcm.clear();
             pcm_offset = 0;
         }
 
-        // Assemble one 1152-frame (24 ms) stereo quantum with sample-accurate gapless
-        // intra-album stitching and configurable inter-album breathing-room silence.
+        // Assemble one 1152-frame (24 ms) stereo AutoDJ quantum with sample-accurate gapless stitching.
         let mut quantum = vec![0.0_f32; quantum_samples];
         let mut filled = 0;
         let mut empty_unit_attempts = 0;
         let max_attempts = planned_units.len().saturating_add(4);
 
         while filled < quantum_samples {
-            // 1. Drain any active inter-album breathing-room pause first.
             if pause_samples_remaining > 0 {
                 let take = pause_samples_remaining.min(quantum_samples - filled);
-                // quantum[filled..filled + take] is already 0.0_f32 silence
                 filled += take;
                 pause_samples_remaining -= take;
                 continue;
             }
 
-            // 2. Drain active decoded track samples.
             if pcm_offset < current_pcm.len() {
                 let avail = (current_pcm.len() - pcm_offset).min(quantum_samples - filled);
-                quantum[filled..filled + avail]
-                    .copy_from_slice(&current_pcm[pcm_offset..pcm_offset + avail]);
+                for (dst, &src) in quantum[filled..filled + avail]
+                    .iter_mut()
+                    .zip(&current_pcm[pcm_offset..pcm_offset + avail])
+                {
+                    *dst = src * current_static_gain;
+                }
                 pcm_offset += avail;
                 filled += avail;
                 continue;
             }
 
-            // 3. Current track finished -> advance to next track inside the committed BroadcastUnit!
             current_pcm.clear();
             pcm_offset = 0;
 
             if let Some(ref u) = active_unit.clone() {
-                if let Some((chosen_idx, samples)) =
+                if let Some((chosen_idx, samples, gain)) =
                     load_next_playable_track_in_unit(&snap, u, next_track_idx_in_unit)
                 {
                     let track = &u.tracks[chosen_idx];
                     next_track_idx_in_unit = chosen_idx + 1;
                     current_pcm = samples;
+                    current_static_gain = gain;
 
-                    // Persist active track index in cursor.json so a crash mid-track resumes cleanly at `chosen_idx`!
                     persist_cursor(
                         &state.runtime_station_dir,
                         &PlaybackCursorState {
@@ -461,17 +553,41 @@ pub fn run_broadcast_loop(state: Arc<EngineSharedState>, max_quanta_for_test: Op
                         },
                     );
 
-                    let np = snap.build_now_playing_for_unit(
-                        Some(u),
-                        chosen_idx,
-                        Some(track),
-                        state.samples_rendered_48k.load(Ordering::Relaxed),
-                    );
-                    let _ = write_atomic_json(
-                        &state.runtime_station_dir.join("public/nowplaying.json"),
-                        &np,
-                    );
-                    outputs.announce_track(Some(track));
+                    // Optional Lua 5.4 metadata transform + non-blocking worker event
+                    let mut display_track = track.clone();
+                    let lua_ctx = LuaTrackContext {
+                        title: track.title.clone(),
+                        artist: track.artist.clone(),
+                        album: track.album.clone(),
+                        playlist: u.playlist_name.clone(),
+                    };
+                    if let Some(ref rt) = metadata_lua {
+                        let rewritten = rt.apply_on_metadata(&lua_ctx);
+                        display_track.title = rewritten.title;
+                        display_track.artist = rewritten.artist;
+                        display_track.album = rewritten.album;
+                    }
+                    lua_worker.notify_nonblocking(LuaWorkerEvent::TrackStarted(lua_ctx));
+
+                    if !was_live_dj {
+                        let np = snap.build_now_playing_for_unit(
+                            Some(u),
+                            chosen_idx,
+                            Some(&display_track),
+                            state.samples_rendered_48k.load(Ordering::Relaxed),
+                        );
+                        let _ = write_atomic_json(
+                            &state.runtime_station_dir.join("public/nowplaying.json"),
+                            &np,
+                        );
+                        let label = if !display_track.artist.is_empty() {
+                            format!("{} - {}", display_track.artist, display_track.title)
+                        } else {
+                            display_track.title.clone()
+                        };
+                        outputs.announce_label(&label);
+                    }
+
                     state
                         .aired_track_titles_for_test
                         .lock()
@@ -480,7 +596,6 @@ pub fn run_broadcast_loop(state: Arc<EngineSharedState>, max_quanta_for_test: Op
                     continue;
                 }
 
-                // Final track of the committed BroadcastUnit has finished!
                 let pause_frames =
                     (u64::from(u.pause_after_ms) * u64::from(ENGINE_SAMPLE_RATE_HZ)) / 1000;
                 pause_samples_remaining = (pause_frames as usize) * ENGINE_CHANNELS;
@@ -499,7 +614,6 @@ pub fn run_broadcast_loop(state: Arc<EngineSharedState>, max_quanta_for_test: Op
                 }
             }
 
-            // 4. BroadcastUnit boundary: check manual operator "Queue Next" first, then planned rotation!
             let manual_next = state
                 .manual_next_units
                 .lock()
@@ -521,6 +635,41 @@ pub fn run_broadcast_loop(state: Arc<EngineSharedState>, max_quanta_for_test: Op
             next_track_idx_in_unit = 0;
         }
 
+        // Smooth equal-power Live DJ crossfade takeover / return ahead of the station's master DSP!
+        let (is_live_now, dj_name, show_title) = dj_crossfader.mix_quantum_in_place(
+            &mut quantum,
+            &state.dj_bridge,
+            snap.dj_reconnect_grace_ms,
+        );
+        if is_live_now != was_live_dj {
+            was_live_dj = is_live_now;
+            if is_live_now {
+                let mut np = snap.build_now_playing(
+                    None,
+                    state.samples_rendered_48k.load(Ordering::Relaxed),
+                );
+                np.is_live_dj = true;
+                np.live_dj_name = dj_name.clone();
+                np.now_playing_artist = dj_name.clone();
+                np.now_playing_title = if show_title.is_empty() {
+                    format!("Live Broadcast ({dj_name})")
+                } else {
+                    show_title.clone()
+                };
+                let _ = write_atomic_json(
+                    &state.runtime_station_dir.join("public/nowplaying.json"),
+                    &np,
+                );
+                outputs.announce_label(&format!(
+                    "{} - {}",
+                    np.now_playing_artist, np.now_playing_title
+                ));
+            }
+        }
+
+        // Master open broadcast DSP chain (Classical / GeneralRadio / TalkPodcast / Custom)
+        dsp_processor.process_quantum_in_place(&mut quantum, 1.0);
+
         outputs.push_pcm_quantum(&quantum);
         quanta_emitted += 1;
         state
@@ -535,6 +684,8 @@ pub fn run_broadcast_loop(state: Arc<EngineSharedState>, max_quanta_for_test: Op
             }
         }
     }
+
+    lua_worker.notify_nonblocking(LuaWorkerEvent::Shutdown);
 }
 
 fn handle_ipc_stream<S: Read + Write>(state: &EngineSharedState, mut stream: S) {
@@ -555,7 +706,10 @@ fn handle_ipc_stream<S: Read + Write>(state: &EngineSharedState, mut stream: S) 
 }
 
 #[cfg(unix)]
-fn spawn_unix_ipc_listener(state: Arc<EngineSharedState>, sock_path: PathBuf) -> Result<(), String> {
+fn spawn_unix_ipc_listener(
+    state: Arc<EngineSharedState>,
+    sock_path: PathBuf,
+) -> Result<(), String> {
     use std::os::unix::net::UnixListener;
 
     if let Some(parent) = sock_path.parent() {
@@ -586,7 +740,10 @@ fn spawn_unix_ipc_listener(state: Arc<EngineSharedState>, sock_path: PathBuf) ->
 }
 
 #[cfg(not(unix))]
-fn spawn_unix_ipc_listener(_state: Arc<EngineSharedState>, _sock_path: PathBuf) -> Result<(), String> {
+fn spawn_unix_ipc_listener(
+    _state: Arc<EngineSharedState>,
+    _sock_path: PathBuf,
+) -> Result<(), String> {
     let _ = handle_ipc_stream::<std::io::Cursor<Vec<u8>>>;
     Ok(())
 }
@@ -599,11 +756,19 @@ fn default_standby_snapshot(slug: &str) -> StationSnapshot {
         station_genre: String::new(),
         public_host: "localhost".into(),
         icecast_loopback_port: 18000,
+        dj_loopback_port: 0,
         icecast_source_user: "source".into(),
         icecast_source_password: "changeme".into(),
         dsp_preset: DspPreset::Classical,
+        dsp_config: None,
         target_lufs: -18.0,
         share_encoders: false,
+        dj_accounts: Vec::new(),
+        dj_crossfade_ms: 1200,
+        dj_reconnect_grace_ms: 3000,
+        record_live_dj: false,
+        recordings_dir: String::new(),
+        lua_hooks: Vec::new(),
         mounts: Vec::new(),
         enable_hls: false,
         hls_segment_length_sec: 4,
@@ -619,7 +784,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.iter().any(|a| a == "--version" || a == "-V") {
         println!(
-            "shostakovich-engine {} (GPL-3.0-only, {} Hz {}ch, ipc v{}, outputs={:?})",
+            "shostakovich-engine {} (GPL-3.0-only, {} Hz {}ch, ipc v{}, lua 5.4, outputs={:?})",
             env!("CARGO_PKG_VERSION"),
             ENGINE_SAMPLE_RATE_HZ,
             ENGINE_CHANNELS,
@@ -630,13 +795,40 @@ fn main() -> ExitCode {
     }
 
     if args.iter().any(|a| a == "--help" || a == "-h") {
-        println!("Usage: shostakovich-engine --station <slug> --runtime-dir <path> [--snapshot <file>]");
+        println!("Usage:");
+        println!(
+            "  shostakovich-engine --station <slug> --runtime-dir <path> [--snapshot <file>]"
+        );
+        println!("  shostakovich-engine --analyze-library <media-dir>");
         println!(
             "Defaults: preset={:?}, lua_max_mem={} MiB",
             DspPreset::Classical,
             LuaSandboxLimits::default().max_memory_bytes / (1024 * 1024)
         );
         return ExitCode::SUCCESS;
+    }
+
+    if let Some(pos) = args.iter().position(|a| a == "--analyze-library") {
+        let Some(dir_str) = args.get(pos + 1) else {
+            eprintln!("shostakovich-engine error: --analyze-library requires a directory path");
+            return ExitCode::FAILURE;
+        };
+        match analyze_library_directory(Path::new(dir_str)) {
+            Ok(report) => match serde_json::to_string_pretty(&report) {
+                Ok(json) => {
+                    println!("{json}");
+                    return ExitCode::SUCCESS;
+                }
+                Err(e) => {
+                    eprintln!("shostakovich-engine serialize error: {e}");
+                    return ExitCode::FAILURE;
+                }
+            },
+            Err(e) => {
+                eprintln!("shostakovich-engine analyze error: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
     }
 
     let mut station_slug = String::from("default");
@@ -669,7 +861,32 @@ fn main() -> ExitCode {
         .and_then(|b| serde_json::from_slice::<StationSnapshot>(&b).ok())
         .unwrap_or_else(|| default_standby_snapshot(&station_slug));
 
+    let dj_port = initial_snap.dj_loopback_port;
+    let dj_lua = LuaAsyncWorker::spawn(initial_snap.lua_hooks.clone(), LuaSandboxLimits::default());
     let state = Arc::new(EngineSharedState::new(initial_snap, station_dir.clone()));
+
+    if dj_port > 0 {
+        let st_for_dj = Arc::clone(&state);
+        let provider = Arc::new(move || {
+            let s = st_for_dj.snapshot.lock().expect("snapshot lock").clone();
+            let rec_dir = if s.recordings_dir.is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(&s.recordings_dir))
+            };
+            (s.dj_accounts.clone(), s.record_live_dj, rec_dir)
+        });
+        if let Err(e) = spawn_loopback_dj_listener(
+            dj_port,
+            Arc::clone(&state.dj_bridge),
+            provider,
+            dj_lua,
+            Arc::clone(&state.shutdown_requested),
+        ) {
+            eprintln!("shostakovich-engine warning: {e}");
+        }
+    }
+
     if let Err(e) = spawn_unix_ipc_listener(Arc::clone(&state), station_dir.join("engine.sock")) {
         eprintln!("shostakovich-engine error: {e}");
         return ExitCode::FAILURE;
@@ -682,9 +899,11 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use shostakovich_ipc::BroadcastUnitKind;
+    use livedj::handle_dj_stream;
+    use shostakovich_ipc::{BroadcastUnitKind, DjAccountSnapshot, MountSnapshot};
+    use std::net::{TcpListener, TcpStream};
 
-    fn write_test_wav_48k_stereo(path: &Path, frames: usize) {
+    fn build_wav_bytes_48k_stereo(frames: usize) -> Vec<u8> {
         let channels: u16 = 2;
         let sample_rate: u32 = 48_000;
         let bits_per_sample: u16 = 16;
@@ -696,7 +915,7 @@ mod tests {
         out.extend_from_slice(&riff_len.to_le_bytes());
         out.extend_from_slice(b"WAVEfmt ");
         out.extend_from_slice(&16_u32.to_le_bytes());
-        out.extend_from_slice(&1_u16.to_le_bytes()); // PCM
+        out.extend_from_slice(&1_u16.to_le_bytes());
         out.extend_from_slice(&channels.to_le_bytes());
         out.extend_from_slice(&sample_rate.to_le_bytes());
         let byte_rate = sample_rate * u32::from(channels) * 2;
@@ -712,7 +931,11 @@ mod tests {
             out.extend_from_slice(&s.to_le_bytes());
             out.extend_from_slice(&s.to_le_bytes());
         }
-        fs::write(path, out).expect("write test wav");
+        out
+    }
+
+    fn write_test_wav_48k_stereo(path: &Path, frames: usize) {
+        fs::write(path, build_wav_bytes_48k_stereo(frames)).expect("write test wav");
     }
 
     #[test]
@@ -751,13 +974,150 @@ mod tests {
     }
 
     #[test]
+    fn output_graph_deduplicates_encoders_when_share_encoders_enabled() {
+        let tmp_dir = env::temp_dir().join(format!("shost-share-enc-{}", std::process::id()));
+        let mut snap = default_standby_snapshot("radio");
+        snap.mounts = vec![
+            MountSnapshot {
+                mount_path: "/main.mp3".into(),
+                display_name: "Main 128k".into(),
+                format: OutputCodec::Mp3,
+                bitrate_kbps: 128,
+                is_default: true,
+                is_public: false,
+                enable_autodj: true,
+            },
+            MountSnapshot {
+                mount_path: "/relay.mp3".into(),
+                display_name: "Relay 128k".into(),
+                format: OutputCodec::Mp3,
+                bitrate_kbps: 128,
+                is_default: false,
+                is_public: false,
+                enable_autodj: true,
+            },
+        ];
+
+        snap.share_encoders = false;
+        let isolated = OutputGraph::build(&snap, &tmp_dir);
+        assert_eq!(isolated.unique_encoder_slot_count(), 2);
+
+        snap.share_encoders = true;
+        let shared = OutputGraph::build(&snap, &tmp_dir);
+        assert_eq!(shared.unique_encoder_slot_count(), 1);
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn live_dj_source_put_takeover_records_mp3_and_crossfades_cleanly() {
+        let tmp_dir = env::temp_dir().join(format!("shost-livedj-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        let rec_dir = tmp_dir.join("recordings");
+        fs::create_dir_all(&rec_dir).expect("mkdir recordings");
+
+        let mut snap = default_standby_snapshot("classical");
+        snap.dj_crossfade_ms = 48; // 2 quanta crossfade
+        snap.dj_reconnect_grace_ms = 50;
+        snap.record_live_dj = true;
+        snap.recordings_dir = rec_dir.to_string_lossy().into_owned();
+        snap.dj_accounts = vec![DjAccountSnapshot {
+            username: "anne".into(),
+            password: "symphony5".into(),
+            display_name: "DJ Anne".into(),
+        }];
+
+        let state = Arc::new(EngineSharedState::new(snap.clone(), tmp_dir.clone()));
+
+        // Stream 12 quanta of live WAV audio over a real loopback socket using Icecast SOURCE handshake!
+        // Base64("anne:symphony5") == "YW5uZTpzeW1waG9ueTU="
+        let ln = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral loopback");
+        let addr = ln.local_addr().unwrap();
+        let bridge_srv = Arc::clone(&state.dj_bridge);
+        let accts_srv = snap.dj_accounts.clone();
+        let rec_srv = rec_dir.clone();
+        let sd_srv = Arc::clone(&state.shutdown_requested);
+
+        let srv_handle = thread::spawn(move || {
+            let (sock, _) = ln.accept().expect("accept DJ");
+            handle_dj_stream(
+                sock,
+                &bridge_srv,
+                &accts_srv,
+                None,
+                true,
+                Some(&rec_srv),
+                &sd_srv,
+            )
+            .expect("DJ stream handled");
+        });
+
+        let mut cli = TcpStream::connect(addr).expect("connect DJ");
+        cli.write_all(
+            b"SOURCE /live.wav ICE/1.0\r\nAuthorization: Basic YW5uZTpzeW1waG9ueTU=\r\nContent-Type: audio/wav\r\nice-name: Evening Mahler Live\r\n\r\n",
+        )
+        .expect("send headers");
+        let wav_payload = build_wav_bytes_48k_stereo(RENDER_QUANTUM_FRAMES * 12);
+        cli.write_all(&wav_payload).expect("send live wav audio");
+        let _ = cli.shutdown(std::net::Shutdown::Write);
+        let mut ack = Vec::new();
+        let _ = cli.read_to_end(&mut ack);
+        drop(cli);
+        srv_handle.join().expect("server thread joined");
+
+        // Run 4 quanta of the broadcast loop: preroll (12 >= 6 quanta) is satisfied -> DJ Anne is LIVE on air!
+        run_broadcast_loop(Arc::clone(&state), Some(4));
+
+        let np_raw = fs::read_to_string(tmp_dir.join("public/nowplaying.json"))
+            .expect("read nowplaying.json");
+        assert!(
+            np_raw.contains("\"is_live_dj\": true")
+                && np_raw.contains("DJ Anne")
+                && np_raw.contains("Evening Mahler Live"),
+            "expected nowplaying.json to reflect Live DJ takeover, got: {np_raw}"
+        );
+
+        // Verify live DJ MP3 recording file was created with non-zero encoded MP3 audio!
+        let rec_files: Vec<_> = fs::read_dir(&rec_dir)
+            .expect("read rec_dir")
+            .flatten()
+            .collect();
+        assert_eq!(rec_files.len(), 1);
+        assert!(
+            rec_files[0].metadata().unwrap().len() > 512,
+            "expected non-empty live MP3 recording"
+        );
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn analyzes_library_directory_with_bs1770_album_and_track_lufs() {
+        let tmp_dir = env::temp_dir().join(format!("shost-analyze-lib-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        let album_dir = tmp_dir.join("Verdi").join("Aida");
+        fs::create_dir_all(&album_dir).expect("mkdir album");
+
+        write_test_wav_48k_stereo(&album_dir.join("1 - 01 Prelude.wav"), 48_000);
+        write_test_wav_48k_stereo(&album_dir.join("2-01 O patria mia.wav"), 48_000);
+
+        let report = analyze_library_directory(&tmp_dir).expect("analyze library");
+        assert_eq!(report.albums.len(), 1);
+        assert_eq!(report.albums[0].relative_dir, "Verdi/Aida");
+        assert!(report.albums[0].album_integrated_lufs.is_some());
+        assert_eq!(report.albums[0].tracks.len(), 2);
+        assert!(report.albums[0].tracks[0].integrated_lufs.is_some());
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
     fn preserves_sacred_album_completion_on_schedule_change_and_resumes_mid_album_after_crash() {
         let tmp_dir =
             env::temp_dir().join(format!("shost-album-resume-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp_dir);
         fs::create_dir_all(&tmp_dir).expect("mkdir");
 
-        // Create 3 short tracks (2 quanta = 2304 frames each) for Aida + 1 track for Evening Jazz
         let aida_1 = tmp_dir.join("1 - 01 Prelude.wav");
         let aida_2 = tmp_dir.join("1 - 02 Celeste Aida.wav");
         let aida_3 = tmp_dir.join("2-01 O patria mia.wav");
@@ -766,7 +1126,13 @@ mod tests {
             write_test_wav_48k_stereo(p, RENDER_QUANTUM_FRAMES * 2);
         }
 
-        let mk_track = |id: u64, path: &Path, title: &str, artist: &str, album: &str, disc: u16, trk: u32| QueuedTrack {
+        let mk_track = |id: u64,
+                        path: &Path,
+                        title: &str,
+                        artist: &str,
+                        album: &str,
+                        disc: u16,
+                        trk: u32| QueuedTrack {
             media_id: id,
             file_path: path.to_string_lossy().into_owned(),
             title: title.into(),
@@ -789,7 +1155,7 @@ mod tests {
             album_key: "main:Verdi/Aida".into(),
             artist_key: "verdi".into(),
             composer_key: "verdi".into(),
-            pause_after_ms: 48, // 2 quanta (48 ms = 2304 frames) of inter-album breathing silence
+            pause_after_ms: 48,
             allow_mid_unit_intermissions: false,
             tracks: vec![
                 mk_track(1, &aida_1, "Prelude", "Verdi", "Aida", 1, 1),
@@ -818,8 +1184,6 @@ mod tests {
             )],
         };
 
-        // Phase A: Start Aida and run 3 quanta -> finishes Track 1 ("Prelude", 2 quanta)
-        // and is halfway through Track 2 ("Celeste Aida", 1 quantum in) when simulated host reboot hits!
         let mut initial_snap = default_standby_snapshot("classical");
         initial_snap.units = vec![aida_unit];
         let state_before_crash = Arc::new(EngineSharedState::new(initial_snap, tmp_dir.clone()));
@@ -833,19 +1197,13 @@ mod tests {
             vec!["Prelude", "Celeste Aida"]
         );
 
-        // Verify cursor.json persisted Track index 1 ("Celeste Aida") of Aida!
         let saved_cursor = load_persisted_cursor(&tmp_dir).expect("cursor.json persisted");
         assert_eq!(saved_cursor.track_index_in_unit, 1);
 
-        // Phase B: Reboot happens AFTER 22:00 when the new schedule snapshot only contains "Evening Jazz"!
-        // Because Aida was committed in cursor.json, the rebooted engine MUST resume at Track 2 ("Celeste Aida"),
-        // play Track 3 ("O patria mia") gaplessly, wait the 2-quantum inter-album breathing pause, and ONLY THEN
-        // switch to "Evening Jazz" ("Blue in Green")!
         let mut post_2200_snap = default_standby_snapshot("classical");
         post_2200_snap.units = vec![jazz_unit];
         let state_after_reboot = Arc::new(EngineSharedState::new(post_2200_snap, tmp_dir.clone()));
 
-        // 2 quanta ("Celeste Aida") + 2 quanta ("O patria mia") + 2 quanta (48 ms inter-album pause) + 1 quantum ("Blue in Green") = 7 quanta
         run_broadcast_loop(Arc::clone(&state_after_reboot), Some(7));
 
         assert_eq!(

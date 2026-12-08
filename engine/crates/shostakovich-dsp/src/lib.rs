@@ -2,9 +2,12 @@
 
 #![forbid(unsafe_code)]
 
-//! Core `48 kHz` stereo `f32` audio domain, open broadcast DSP preset contracts,
-//! BS.1770 album-level static gain, stateful fractional stereo resampling, and
-//! the 2-airing clipped-file quarantine policy.
+//! Core `48 kHz` stereo `f32` audio domain, open broadcast DSP chains (`processor`),
+//! ITU-R BS.1770-4 / EBU R128 track & album loudness metering (`bs1770`),
+//! stateful fractional stereo resampling, and the 2-airing clipped-file quarantine policy.
+
+pub mod bs1770;
+pub mod processor;
 
 use serde::{Deserialize, Serialize};
 
