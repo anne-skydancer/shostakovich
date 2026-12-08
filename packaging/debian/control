@@ -1,0 +1,16 @@
+Source: shostakovich
+Section: sound
+Priority: optional
+Maintainer: Anne Skydancer <anne@skydancerfamily.net>
+Build-Depends: debhelper-compat (= 13), cargo, rustc, golang-go (>= 2:1.24~)
+Standards-Version: 4.7.0
+Homepage: https://github.com/anne-skydancer/shostakovich
+
+Package: shostakovich
+Architecture: any
+Depends: ${shlibs:Depends}, ${misc:Depends}, icecast2, nginx, postgresql, ffmpeg, adduser
+Description: Native Rust, Go, and Lua 5.4 internet radio broadcasting platform
+ Clean-room GPL-3.0 internet radio and audio broadcasting platform built for
+ hardened Linux chroots (s6, dinit, OpenRC, systemd) and FreeBSD VNET jails
+ without Docker. Features Broadcast-Unit Album Shuffle, ITU-R BS.1770-4 album
+ loudness, open broadcast DSP, unified-user SFTP, and portless nginx streams.

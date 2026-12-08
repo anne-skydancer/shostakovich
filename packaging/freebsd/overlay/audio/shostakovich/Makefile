@@ -1,6 +1,6 @@
 PORTNAME=	shostakovich
 DISTVERSIONPREFIX=	v
-DISTVERSION=	0.1.0-alpha5
+DISTVERSION=	0.1.0-beta1
 CATEGORIES=	audio www
 
 MAINTAINER=	anne@skydancerfamily.net
@@ -91,6 +91,8 @@ do-install:
 		${STAGEDIR}${DATADIR}/migrations/0001_initial_schema.sql
 	${INSTALL_DATA} ${WRKSRC}/control/migrations/0002_broadcast_unit_playlists.sql \
 		${STAGEDIR}${DATADIR}/migrations/0002_broadcast_unit_playlists.sql
+	${INSTALL_DATA} ${WRKSRC}/control/migrations/0003_unified_sftp_rbac_and_ops.sql \
+		${STAGEDIR}${DATADIR}/migrations/0003_unified_sftp_rbac_and_ops.sql
 	${INSTALL_DATA} ${WRKSRC}/packaging/nginx/station-vhost.conf.tmpl \
 		${STAGEDIR}${DATADIR}/nginx/station-vhost.conf.tmpl
 	${INSTALL_DATA} ${WRKSRC}/packaging/nginx/stream-dj-sni.conf.tmpl \

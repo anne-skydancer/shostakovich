@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"os/exec"
 	"path/filepath"
@@ -17,39 +18,59 @@ import (
 	"sync"
 
 	"github.com/anne-skydancer/shostakovich/control/internal/edge"
+	"github.com/anne-skydancer/shostakovich/control/internal/ops"
 	"github.com/anne-skydancer/shostakovich/control/internal/playlist"
 	"github.com/anne-skydancer/shostakovich/control/internal/runner"
 	"github.com/anne-skydancer/shostakovich/control/internal/state"
 	"github.com/anne-skydancer/shostakovich/control/internal/storage"
 )
 
+type SFTPEndpointInfo struct {
+	Enabled bool   `json:"enabled"`
+	Port    int    `json:"port"`
+	HostKey string `json:"host_key,omitempty"`
+}
+
 type Server struct {
-	store      *state.Store
-	runtimeDir string
-	sessionsMu sync.RWMutex
-	sessions   map[string]int64 // session token -> user ID
+	store          *state.Store
+	runtimeDir     string
+	sftpInfo       SFTPEndpointInfo
+	onMediaChanged func(stationSlug string)
+	sessionsMu     sync.RWMutex
+	sessions       map[string]int64 // session token -> user ID
 }
 
 func NewServer(store *state.Store, runtimeDir string) *Server {
 	return &Server{
 		store:      store,
 		runtimeDir: runtimeDir,
+		sftpInfo:   SFTPEndpointInfo{Enabled: false, Port: 2022},
 		sessions:   make(map[string]int64),
 	}
 }
 
+func (s *Server) ConfigureSFTPInfo(info SFTPEndpointInfo, onMediaChanged func(stationSlug string)) {
+	s.sftpInfo = info
+	s.onMediaChanged = onMediaChanged
+}
+
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
+	mux.Handle("/ui/", uiStaticHandler())
+	mux.HandleFunc("/public/", s.handlePublicPlayer)
 	mux.HandleFunc("/api/v1/health", s.handleHealth)
 	mux.HandleFunc("/setup", s.handleSetupPage)
 	mux.HandleFunc("/api/v1/setup/claim", s.handleSetupClaim)
 	mux.HandleFunc("/api/v1/auth/login", s.handleLogin)
+	mux.HandleFunc("/api/v1/users", s.handleUsers)
+	mux.HandleFunc("/api/v1/users/sftp-access", s.handleUserSFTPAccess)
 	mux.HandleFunc("/api/v1/stations", s.handleStations)
 	mux.HandleFunc("/api/v1/stations/", s.handleStationSubroutes)
 	mux.HandleFunc("/api/v1/storage-locations", s.handleStorageLocations)
 	mux.HandleFunc("/api/v1/storage-locations/verify", s.handleStorageLocationsVerify)
 	mux.HandleFunc("/api/v1/storage-locations/host-commands", s.handleStorageHostCommands)
 	mux.HandleFunc("/api/v1/settings/metadata-services", s.handleMetadataServices)
+	mux.HandleFunc("/api/v1/ops/import-dry-run", s.handleImportDryRun)
 	mux.HandleFunc("/", s.handleIndex)
 	return mux
 }
@@ -58,6 +79,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":    "ok",
 		"unclaimed": s.store.IsUnclaimed(),
+		"sftp":      s.sftpInfo,
 	})
 }
 
@@ -241,14 +263,14 @@ func (s *Server) handleStationSubroutes(w http.ResponseWriter, r *http.Request) 
 	if !s.requireSession(w, r) {
 		return
 	}
-	// Expected path: /api/v1/stations/<slug>/<action>
+	// Expected path: /api/v1/stations/<slug>/<action>[/<subaction>]
 	trimmed := strings.TrimPrefix(r.URL.Path, "/api/v1/stations/")
 	parts := strings.Split(strings.Trim(trimmed, "/"), "/")
-	if len(parts) != 2 || parts[0] == "" {
+	if len(parts) < 2 || parts[0] == "" {
 		http.NotFound(w, r)
 		return
 	}
-	slug, action := parts[0], parts[1]
+	slug, action := parts[0], strings.Join(parts[1:], "/")
 
 	switch action {
 	case "library":
@@ -465,6 +487,43 @@ func (s *Server) handleStationSubroutes(w http.ResponseWriter, r *http.Request) 
 		}
 		writeJSON(w, http.StatusOK, list)
 
+	case "files/upload":
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if err := r.ParseMultipartForm(64 << 20); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid multipart form"})
+			return
+		}
+		files := r.MultipartForm.File["files"]
+		relPaths := r.MultipartForm.Value["paths"]
+		var savedPaths []string
+		for idx, fh := range files {
+			rel := fh.Filename
+			if idx < len(relPaths) && strings.TrimSpace(relPaths[idx]) != "" {
+				rel = relPaths[idx]
+			}
+			f, err := fh.Open()
+			if err != nil {
+				continue
+			}
+			saved, saveErr := s.store.SaveUploadedMediaFile(slug, rel, f)
+			_ = f.Close()
+			if saveErr != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": saveErr.Error()})
+				return
+			}
+			savedPaths = append(savedPaths, saved)
+		}
+		if len(savedPaths) > 0 && s.onMediaChanged != nil {
+			s.onMediaChanged(slug)
+		}
+		writeJSON(w, http.StatusCreated, map[string]any{
+			"uploaded_count": len(savedPaths),
+			"paths":          savedPaths,
+		})
+
 	case "analyze":
 		if r.Method != http.MethodPost {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -566,15 +625,125 @@ func (s *Server) handleStorageHostCommands(w http.ResponseWriter, r *http.Reques
 	})
 }
 
+func (s *Server) handleUsers(w http.ResponseWriter, r *http.Request) {
+	if !s.requireSession(w, r) {
+		return
+	}
+	switch r.Method {
+	case http.MethodGet:
+		writeJSON(w, http.StatusOK, s.store.ListUsers())
+
+	case http.MethodPost:
+		var req struct {
+			Email               string   `json:"email"`
+			DisplayName         string   `json:"display_name"`
+			Password            string   `json:"password"`
+			IsPlatformAdmin     bool     `json:"is_platform_admin"`
+			CanUseSFTP          bool     `json:"can_use_sftp"`
+			AllowedStationSlugs []string `json:"allowed_station_slugs"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+			return
+		}
+		u, err := s.store.CreateUser(req.Email, req.DisplayName, req.Password, req.IsPlatformAdmin, req.CanUseSFTP, req.AllowedStationSlugs)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusCreated, u)
+
+	default:
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	}
+}
+
+func (s *Server) handleUserSFTPAccess(w http.ResponseWriter, r *http.Request) {
+	if !s.requireSession(w, r) {
+		return
+	}
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		Email            string `json:"email"`
+		CanUseSFTP       bool   `json:"can_use_sftp"`
+		SSHAuthorizedKey string `json:"ssh_authorized_key"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+		return
+	}
+	u, err := s.store.SetUserSFTPAccess(req.Email, req.CanUseSFTP, req.SSHAuthorizedKey)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, u)
+}
+
 func (s *Server) handleMetadataServices(w http.ResponseWriter, r *http.Request) {
 	if !s.requireSession(w, r) {
 		return
 	}
-	if r.Method != http.MethodGet {
+	switch r.Method {
+	case http.MethodGet:
+		writeJSON(w, http.StatusOK, s.store.ListMetadataServices())
+
+	case http.MethodPost:
+		var req struct {
+			ServiceKey       string `json:"service_key"`
+			Enabled          bool   `json:"enabled"`
+			EndpointURL      string `json:"endpoint_url"`
+			ContactUserAgent string `json:"contact_user_agent"`
+			APIKey           string `json:"api_key"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+			return
+		}
+		updated, err := s.store.UpdateMetadataService(req.ServiceKey, req.Enabled, req.EndpointURL, req.ContactUserAgent, req.APIKey)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, updated)
+
+	default:
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	}
+}
+
+func (s *Server) handleImportDryRun(w http.ResponseWriter, r *http.Request) {
+	if !s.requireSession(w, r) {
+		return
+	}
+	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	writeJSON(w, http.StatusOK, s.store.ListMetadataServices())
+	raw, err := io.ReadAll(io.LimitReader(r.Body, 16*1024*1024))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "read body failed"})
+		return
+	}
+	plan, err := ops.DryRunImportStationJSON(raw)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, plan)
+}
+
+func (s *Server) handlePublicPlayer(w http.ResponseWriter, _ *http.Request) {
+	raw, err := embeddedUIFS.ReadFile("ui/public-player.html")
+	if err != nil {
+		http.Error(w, "public player unavailable", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_, _ = w.Write(raw)
 }
 
 func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
@@ -586,9 +755,13 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/setup", http.StatusSeeOther)
 		return
 	}
+	raw, err := embeddedUIFS.ReadFile("ui/index.html")
+	if err != nil {
+		http.Error(w, "UI asset missing", http.StatusInternalServerError)
+		return
+	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	fmt.Fprint(w, `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Shostakovich</title></head>
-<body><h1>Shostakovich Broadcast Control Plane</h1><p>Platform status: OWNED (setup disarmed).</p></body></html>`)
+	_, _ = w.Write(raw)
 }
 
 // MaterializeAndPushStation writes autonomous station artifacts and best-effort pushes

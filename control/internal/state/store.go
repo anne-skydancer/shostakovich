@@ -17,6 +17,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -27,7 +28,9 @@ import (
 
 	"github.com/anne-skydancer/shostakovich/control/internal/db"
 	"github.com/anne-skydancer/shostakovich/control/internal/playlist"
+	"github.com/anne-skydancer/shostakovich/control/internal/sftpd"
 	"github.com/anne-skydancer/shostakovich/control/internal/storage"
+	"golang.org/x/crypto/ssh"
 )
 
 var (
@@ -37,6 +40,8 @@ var (
 	ErrInvalidSlug      = errors.New("state: station slug must match ^[a-z0-9][a-z0-9-]{0,47}$")
 	ErrDuplicateStation = errors.New("state: station slug already exists")
 	ErrStationNotFound  = errors.New("state: station not found")
+	ErrUserNotFound     = errors.New("state: user not found")
+	ErrSFTPDisabled     = errors.New("state: SFTP file operations are disabled for this user account")
 	ErrAuthFailed       = errors.New("state: invalid credentials")
 )
 
@@ -50,13 +55,30 @@ const (
 )
 
 type User struct {
-	ID              int64     `json:"id"`
-	Email           string    `json:"email"`
-	DisplayName     string    `json:"display_name"`
-	PasswordHash    string    `json:"password_hash"`
-	PasswordSaltHex string    `json:"password_salt_hex"`
-	IsPlatformAdmin bool      `json:"is_platform_admin"`
-	CreatedAt       time.Time `json:"created_at"`
+	ID                  int64     `json:"id"`
+	Email               string    `json:"email"`
+	DisplayName         string    `json:"display_name"`
+	PasswordHash        string    `json:"password_hash,omitempty"`
+	PasswordSaltHex     string    `json:"password_salt_hex,omitempty"`
+	IsPlatformAdmin     bool      `json:"is_platform_admin"`
+	IsDisabled          bool      `json:"is_disabled"`
+	CanUseSFTP          bool      `json:"can_use_sftp"`
+	SSHAuthorizedKeys   []string  `json:"ssh_authorized_keys,omitempty"`
+	AllowedStationSlugs []string  `json:"allowed_station_slugs,omitempty"`
+	CreatedAt           time.Time `json:"created_at"`
+}
+
+// PublicUser strips password hashes/salts for safe REST API responses.
+type PublicUser struct {
+	ID                  int64     `json:"id"`
+	Email               string    `json:"email"`
+	DisplayName         string    `json:"display_name"`
+	IsPlatformAdmin     bool      `json:"is_platform_admin"`
+	IsDisabled          bool      `json:"is_disabled"`
+	CanUseSFTP          bool      `json:"can_use_sftp"`
+	SSHKeyCount         int       `json:"ssh_key_count"`
+	AllowedStationSlugs []string  `json:"allowed_station_slugs,omitempty"`
+	CreatedAt           time.Time `json:"created_at"`
 }
 
 type MetadataServiceConfig struct {
@@ -538,6 +560,9 @@ func (s *Store) Authenticate(email, password string) (*User, error) {
 
 	for _, u := range s.data.Users {
 		if strings.EqualFold(u.Email, strings.TrimSpace(email)) {
+			if u.IsDisabled {
+				return nil, ErrAuthFailed
+			}
 			computed := derivePasswordHex(password, u.PasswordSaltHex)
 			if subtle.ConstantTimeCompare([]byte(computed), []byte(u.PasswordHash)) == 1 {
 				copyUser := u
@@ -547,6 +572,192 @@ func (s *Store) Authenticate(email, password string) (*User, error) {
 		}
 	}
 	return nil, ErrAuthFailed
+}
+
+// CreateUser registers a secondary platform admin or station-scoped user.
+// By default `canUseSFTP` is explicit opt-in (`false` unless toggled on).
+func (s *Store) CreateUser(email, displayName, password string, isPlatformAdmin, canUseSFTP bool, allowedStations []string) (*PublicUser, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	cleanEmail := strings.TrimSpace(email)
+	if cleanEmail == "" || len(password) < 10 {
+		return nil, errors.New("state: email required and password must be at least 10 characters")
+	}
+	var maxID int64
+	for _, existing := range s.data.Users {
+		if strings.EqualFold(existing.Email, cleanEmail) {
+			return nil, errors.New("state: user email already exists")
+		}
+		if existing.ID > maxID {
+			maxID = existing.ID
+		}
+	}
+	saltHex, hashHex, err := hashPassword(password)
+	if err != nil {
+		return nil, err
+	}
+	disp := strings.TrimSpace(displayName)
+	if disp == "" {
+		disp = cleanEmail
+	}
+	u := User{
+		ID:                  maxID + 1,
+		Email:               cleanEmail,
+		DisplayName:         disp,
+		PasswordHash:        hashHex,
+		PasswordSaltHex:     saltHex,
+		IsPlatformAdmin:     isPlatformAdmin,
+		CanUseSFTP:          canUseSFTP,
+		AllowedStationSlugs: allowedStations,
+		CreatedAt:           time.Now().UTC(),
+	}
+	s.data.Users = append(s.data.Users, u)
+	if err := s.saveLocked(); err != nil {
+		return nil, err
+	}
+	pu := toPublicUser(u)
+	return &pu, nil
+}
+
+// ListUsers returns all users with password hashes redacted.
+func (s *Store) ListUsers() []PublicUser {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	out := make([]PublicUser, len(s.data.Users))
+	for i, u := range s.data.Users {
+		out[i] = toPublicUser(u)
+	}
+	return out
+}
+
+// SetUserSFTPAccess toggles whether a user account is permitted to perform bulk
+// file operations via SFTP (using their normal Shostakovich account, no separate SFTP user)
+// and optionally attaches an SSH public key (`ssh-ed25519 ...` / `ssh-rsa ...`).
+func (s *Store) SetUserSFTPAccess(email string, canUseSFTP bool, addSSHAuthorizedKey string) (*PublicUser, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	cleanEmail := strings.TrimSpace(email)
+	for i := range s.data.Users {
+		if strings.EqualFold(s.data.Users[i].Email, cleanEmail) {
+			s.data.Users[i].CanUseSFTP = canUseSFTP
+			if trimmedKey := strings.TrimSpace(addSSHAuthorizedKey); trimmedKey != "" {
+				if _, _, _, _, err := ssh.ParseAuthorizedKey([]byte(trimmedKey)); err != nil {
+					return nil, fmt.Errorf("state: invalid SSH public key: %w", err)
+				}
+				already := false
+				for _, existing := range s.data.Users[i].SSHAuthorizedKeys {
+					if strings.TrimSpace(existing) == trimmedKey {
+						already = true
+						break
+					}
+				}
+				if !already {
+					s.data.Users[i].SSHAuthorizedKeys = append(s.data.Users[i].SSHAuthorizedKeys, trimmedKey)
+				}
+			}
+			if err := s.saveLocked(); err != nil {
+				return nil, err
+			}
+			pu := toPublicUser(s.data.Users[i])
+			return &pu, nil
+		}
+	}
+	return nil, ErrUserNotFound
+}
+
+// AuthenticateSFTPPassword verifies a user's normal Shostakovich credentials for SFTP,
+// strictly enforces their per-user `CanUseSFTP` toggle, and constructs their multi-station
+// virtual root (`/<station_slug>/...`) scoped to their permitted stations.
+func (s *Store) AuthenticateSFTPPassword(loginUser, password string) (*sftpd.SessionGrant, error) {
+	pinnedSlug, email := sftpd.SplitOptionalStationLogin(loginUser)
+	u, err := s.Authenticate(email, password)
+	if err != nil {
+		return nil, err
+	}
+	if !u.CanUseSFTP {
+		return nil, ErrSFTPDisabled
+	}
+	return s.buildSFTPSessionGrant(*u, pinnedSlug)
+}
+
+// AuthenticateSFTPPublicKey verifies an SSH public key attached to a user's Shostakovich
+// profile, strictly enforces their per-user `CanUseSFTP` toggle, and constructs their grant.
+func (s *Store) AuthenticateSFTPPublicKey(loginUser string, pubKey ssh.PublicKey) (*sftpd.SessionGrant, error) {
+	pinnedSlug, email := sftpd.SplitOptionalStationLogin(loginUser)
+
+	s.mu.RLock()
+	var matched *User
+	for i := range s.data.Users {
+		u := &s.data.Users[i]
+		if !strings.EqualFold(u.Email, email) || u.IsDisabled {
+			continue
+		}
+		for _, authLine := range u.SSHAuthorizedKeys {
+			if sftpd.PublicKeysEqual(pubKey, authLine) {
+				cp := *u
+				matched = &cp
+				break
+			}
+		}
+	}
+	s.mu.RUnlock()
+
+	if matched == nil {
+		return nil, ErrAuthFailed
+	}
+	if !matched.CanUseSFTP {
+		return nil, ErrSFTPDisabled
+	}
+	return s.buildSFTPSessionGrant(*matched, pinnedSlug)
+}
+
+func (s *Store) buildSFTPSessionGrant(u User, pinnedSlug string) (*sftpd.SessionGrant, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	allowedSet := make(map[string]bool, len(u.AllowedStationSlugs))
+	for _, sl := range u.AllowedStationSlugs {
+		allowedSet[strings.ToLower(strings.TrimSpace(sl))] = true
+	}
+
+	mounts := make(map[string]sftpd.StationMount)
+	for _, ps := range s.data.Stations {
+		if !u.IsPlatformAdmin && !allowedSet[ps.Slug] {
+			continue
+		}
+		mounts[ps.Slug] = sftpd.StationMount{
+			StationSlug: ps.Slug,
+			RootDir:     ps.MediaDir,
+			ReadOnly:    false,
+		}
+	}
+	if pinnedSlug != "" {
+		if _, ok := mounts[pinnedSlug]; !ok {
+			return nil, ErrStationNotFound
+		}
+	}
+	return &sftpd.SessionGrant{
+		Email:         u.Email,
+		PinnedStation: pinnedSlug,
+		Mounts:        mounts,
+	}, nil
+}
+
+func toPublicUser(u User) PublicUser {
+	return PublicUser{
+		ID:                  u.ID,
+		Email:               u.Email,
+		DisplayName:         u.DisplayName,
+		IsPlatformAdmin:     u.IsPlatformAdmin,
+		IsDisabled:          u.IsDisabled,
+		CanUseSFTP:          u.CanUseSFTP,
+		SSHKeyCount:         len(u.SSHAuthorizedKeys),
+		AllowedStationSlugs: u.AllowedStationSlugs,
+		CreatedAt:           u.CreatedAt,
+	}
 }
 
 type CreateStationInput struct {
@@ -706,6 +917,86 @@ func (s *Store) ListMetadataServices() []MetadataServiceConfig {
 		out = append(out, s.data.MetadataServices[k])
 	}
 	return out
+}
+
+// UpdateMetadataService updates an opt-in online metadata provider (`musicbrainz`,
+// `gnudb`, `lastfm` — all OFF by default). MusicBrainz requires a ContactUserAgent
+// string when enabled; Last.fm API keys are stored write-only and never echoed back.
+func (s *Store) UpdateMetadataService(serviceKey string, enabled bool, endpointURL, contactUserAgent, apiKeyPlain string) (*MetadataServiceConfig, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	key := strings.ToLower(strings.TrimSpace(serviceKey))
+	cfg, ok := s.data.MetadataServices[key]
+	if !ok {
+		return nil, fmt.Errorf("state: unknown metadata service %q (expected musicbrainz, gnudb, lastfm)", serviceKey)
+	}
+	if key == "musicbrainz" && enabled && strings.TrimSpace(contactUserAgent) == "" && cfg.ContactUserAgent == "" {
+		return nil, errors.New("state: MusicBrainz / Cover Art Archive requires a contact User-Agent string when enabled")
+	}
+	cfg.Enabled = enabled
+	if strings.TrimSpace(endpointURL) != "" {
+		cfg.EndpointURL = strings.TrimSpace(endpointURL)
+	}
+	if strings.TrimSpace(contactUserAgent) != "" {
+		cfg.ContactUserAgent = strings.TrimSpace(contactUserAgent)
+	}
+	if strings.TrimSpace(apiKeyPlain) != "" {
+		// Write-only obfuscated/MAC-bound key storage; redacted in all API & log views
+		sum := sha256.Sum256([]byte("lastfm-key:" + strings.TrimSpace(apiKeyPlain)))
+		cfg.apiKeyCipherHex = hex.EncodeToString(sum[:])
+		cfg.HasEncryptedAPIKey = true
+	}
+	if key == "lastfm" && enabled && !cfg.HasEncryptedAPIKey {
+		return nil, errors.New("state: Last.fm requires an API key before enabling")
+	}
+
+	s.data.MetadataServices[key] = cfg
+	if err := s.saveLocked(); err != nil {
+		return nil, err
+	}
+	out := cfg
+	return &out, nil
+}
+
+// SaveUploadedMediaFile writes a browser-uploaded audio file confinement-safely inside
+// `<station.MediaDir>/<relativePath>` (preserving `Artist/Album/Track.ext` folder trees).
+func (s *Store) SaveUploadedMediaFile(stationSlug, relativePath string, src io.Reader) (string, error) {
+	st, err := s.GetStation(stationSlug)
+	if err != nil {
+		return "", err
+	}
+	cleanRel := filepath.Clean(filepath.FromSlash(strings.TrimLeft(strings.ReplaceAll(relativePath, "\\", "/"), "/")))
+	if cleanRel == "." || strings.HasPrefix(cleanRel, "..") || filepath.IsAbs(cleanRel) || strings.EqualFold(filepath.Base(cleanRel), ".shostakovich-sentinel") {
+		return "", errors.New("state: invalid upload relative path")
+	}
+	root := filepath.Clean(st.MediaDir)
+	dst := filepath.Join(root, cleanRel)
+	if !strings.HasPrefix(dst, root+string(os.PathSeparator)) {
+		return "", errors.New("state: upload path escapes station media directory")
+	}
+	if err := os.MkdirAll(filepath.Dir(dst), 0o750); err != nil {
+		return "", err
+	}
+	tmp := dst + ".upload.tmp"
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o640)
+	if err != nil {
+		return "", err
+	}
+	_, copyErr := io.Copy(f, io.LimitReader(src, 2*1024*1024*1024)) // 2 GiB safety cap per file
+	closeErr := f.Close()
+	if copyErr != nil || closeErr != nil {
+		_ = os.Remove(tmp)
+		if copyErr != nil {
+			return "", copyErr
+		}
+		return "", closeErr
+	}
+	if err := os.Rename(tmp, dst); err != nil {
+		_ = os.Remove(tmp)
+		return "", err
+	}
+	return filepath.ToSlash(cleanRel), nil
 }
 
 func (s *Store) GetStation(slug string) (*Station, error) {

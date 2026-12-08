@@ -12,10 +12,12 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"syscall"
 	"time"
 
@@ -115,33 +117,37 @@ func main() {
 	})
 	go worker.RunLoop(ctx, 500*time.Millisecond)
 
-	// Embedded station-scoped bulk SFTP server
+	enqueueScan := func(stationSlug string) {
+		_, _ = jobBackend.Enqueue(ctx, "default", db.JobKindLibraryScan, map[string]string{"station": stationSlug}, time.Now().UTC(), 3)
+	}
+
+	webSrv := web.NewServer(store, *runtimeDir)
+
+	// Embedded unified-account SFTP server (normal Shostakovich user account + per-user `can_use_sftp` toggle)
 	if *sftpListen != "" {
-		sftpSrv, err := sftpd.NewServer(
+		sftpSrv, err := sftpd.NewUnifiedServer(
 			filepath.Join(*dataDir, "sftp_host_ed25519.pem"),
-			func(stationSlug, email, password string) (*sftpd.AuthResult, error) {
-				if _, err := store.Authenticate(email, password); err != nil {
-					return nil, err
-				}
-				st, err := store.GetStation(stationSlug)
-				if err != nil {
-					return nil, err
-				}
-				return &sftpd.AuthResult{
-					StationSlug: st.Slug,
-					RootDir:     st.MediaDir,
-					ReadOnly:    false,
-				}, nil
-			},
-			func(stationSlug string) {
-				_, _ = jobBackend.Enqueue(ctx, "default", db.JobKindLibraryScan, map[string]string{"station": stationSlug}, time.Now().UTC(), 3)
-			},
+			store.AuthenticateSFTPPassword,
+			store.AuthenticateSFTPPublicKey,
+			enqueueScan,
 		)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "warning: embedded SFTP init failed: %v\n", err)
 		} else {
+			sftpPort := 2022
+			if _, portStr, splitErr := net.SplitHostPort(*sftpListen); splitErr == nil {
+				if p, convErr := strconv.Atoi(portStr); convErr == nil && p > 0 {
+					sftpPort = p
+				}
+			}
+			webSrv.ConfigureSFTPInfo(web.SFTPEndpointInfo{
+				Enabled: true,
+				Port:    sftpPort,
+				HostKey: sftpSrv.HostAuthorizedKeyLine(),
+			}, enqueueScan)
+
 			go func() {
-				fmt.Printf("Embedded station-scoped SFTP server listening on %s (hostkey: %s)\n",
+				fmt.Printf("Embedded unified-account SFTP server listening on %s (hostkey: %s)\n",
 					*sftpListen, sftpSrv.HostAuthorizedKeyLine())
 				if err := sftpSrv.ListenAndServe(ctx, *sftpListen); err != nil {
 					fmt.Fprintf(os.Stderr, "warning: embedded SFTP listener stopped: %v\n", err)
@@ -158,7 +164,7 @@ func main() {
 
 	srv := &http.Server{
 		Addr:              *listenAddr,
-		Handler:           web.NewServer(store, *runtimeDir).Handler(),
+		Handler:           webSrv.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 

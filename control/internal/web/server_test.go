@@ -248,4 +248,38 @@ func TestEndToEndSetupDisarmLoginAndStationCreation(t *testing.T) {
 	if len(flagged) != 1 || !flagged[0].IsClipped || flagged[0].RelativePath != "Queen/Innuendo/01 - Innuendo.flac" {
 		t.Fatalf("expected clipped track on review list, got %+v", flagged)
 	}
+
+	// 8. Verify self-hosted zero-CDN Vue 3 UI & Public Player assets serve cleanly
+	for _, assetPath := range []string{"/", "/ui/app.js", "/ui/vendor/vue.esm-browser.prod.js", "/public/leningrad"} {
+		aResp, err := http.Get(ts.URL + assetPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		aResp.Body.Close()
+		if aResp.StatusCode != http.StatusOK {
+			t.Fatalf("expected 200 OK for embedded UI asset %s, got %d", assetPath, aResp.StatusCode)
+		}
+	}
+
+	// 9. Verify unified-user SFTP toggle (`can_use_sftp`) gates SFTP access on normal user accounts
+	if _, err := st.AuthenticateSFTPPassword("anne@skydancer.net", "Symphony-No-5-In-D-Minor"); err != state.ErrSFTPDisabled {
+		t.Fatalf("expected SFTP login to be rejected when can_use_sftp=false, got err=%v", err)
+	}
+	doAuthedPost("/api/v1/users/sftp-access", map[string]any{
+		"email":        "anne@skydancer.net",
+		"can_use_sftp": true,
+	}, http.StatusOK)
+
+	grant, err := st.AuthenticateSFTPPassword("anne@skydancer.net", "Symphony-No-5-In-D-Minor")
+	if err != nil || grant.Mounts["leningrad"].StationSlug != "leningrad" {
+		t.Fatalf("expected unified SFTP grant with /leningrad/ virtual mount after toggle ON, got grant=%+v err=%v", grant, err)
+	}
+
+	doAuthedPost("/api/v1/users/sftp-access", map[string]any{
+		"email":        "anne@skydancer.net",
+		"can_use_sftp": false,
+	}, http.StatusOK)
+	if _, err := st.AuthenticateSFTPPassword("anne@skydancer.net", "Symphony-No-5-In-D-Minor"); err != state.ErrSFTPDisabled {
+		t.Fatalf("expected immediate SFTP revocation when can_use_sftp toggled back to false, got err=%v", err)
+	}
 }

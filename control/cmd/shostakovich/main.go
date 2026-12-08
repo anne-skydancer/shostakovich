@@ -15,6 +15,7 @@ import (
 	"strings"
 
 	"github.com/anne-skydancer/shostakovich/control/internal/db"
+	"github.com/anne-skydancer/shostakovich/control/internal/ops"
 	"github.com/anne-skydancer/shostakovich/control/internal/playlist"
 	"github.com/anne-skydancer/shostakovich/control/internal/runner"
 	"github.com/anne-skydancer/shostakovich/control/internal/state"
@@ -78,6 +79,30 @@ func main() {
 	case "lua":
 		runLuaSubcommand(os.Args[2:])
 
+	case "user":
+		runUserSubcommand(os.Args[2:])
+
+	case "backup":
+		runBackupSubcommand(os.Args[2:])
+
+	case "import-dry-run":
+		fs := flag.NewFlagSet("import-dry-run", flag.ExitOnError)
+		filePath := fs.String("file", "", "Exported station JSON file to analyze")
+		_ = fs.Parse(os.Args[2:])
+		raw, err := os.ReadFile(*filePath)
+		if err != nil {
+			fatal(err)
+		}
+		plan, err := ops.DryRunImportStationJSON(raw)
+		if err != nil {
+			fatal(err)
+		}
+		fmt.Printf("Dry-run plan for %q -> slug=%s preset=%s mapped_playlists=%d\n",
+			plan.StationName, plan.SuggestedSlug, plan.SuggestedDSPPreset, len(plan.MappedPlaylists))
+		for _, w := range plan.Warnings {
+			fmt.Printf("  WARNING: %s\n", w)
+		}
+
 	case "storage":
 		runStorageSubcommand(os.Args[2:])
 
@@ -101,16 +126,7 @@ func main() {
 		fmt.Printf("PostgreSQL schema up to date (newly applied: %d -> %v)\n", len(applied), applied)
 
 	case "metadata":
-		fs := flag.NewFlagSet("metadata", flag.ExitOnError)
-		dataDir := fs.String("data-dir", "/var/db/shostakovich", "Data directory")
-		_ = fs.Parse(os.Args[2:])
-		store, err := state.Open(*dataDir, "localhost")
-		if err != nil {
-			fatal(err)
-		}
-		for _, svc := range store.ListMetadataServices() {
-			fmt.Printf("%-14s enabled=%-5v endpoint=%s\n", svc.ServiceKey, svc.Enabled, svc.EndpointURL)
-		}
+		runMetadataSubcommand(os.Args[2:])
 
 	case "storage-example":
 		cmds := storage.RenderHostSetupCommands(storage.OffJailRequest{
@@ -646,6 +662,165 @@ func runLuaSubcommand(args []string) {
 	}
 }
 
+func runUserSubcommand(args []string) {
+	if len(args) == 0 {
+		fmt.Println("Usage: shostakovich user <list|create|sftp> [flags]")
+		os.Exit(1)
+	}
+	switch args[0] {
+	case "list":
+		fs := flag.NewFlagSet("user list", flag.ExitOnError)
+		dataDir := fs.String("data-dir", "/var/db/shostakovich", "Data directory")
+		_ = fs.Parse(args[1:])
+		store, err := state.Open(*dataDir, "localhost")
+		if err != nil {
+			fatal(err)
+		}
+		for _, u := range store.ListUsers() {
+			fmt.Printf("#%d %-28s admin=%-5v can_use_sftp=%-5v ssh_keys=%d (%s)\n",
+				u.ID, u.Email, u.IsPlatformAdmin, u.CanUseSFTP, u.SSHKeyCount, u.DisplayName)
+		}
+
+	case "create":
+		fs := flag.NewFlagSet("user create", flag.ExitOnError)
+		dataDir := fs.String("data-dir", "/var/db/shostakovich", "Data directory")
+		email := fs.String("email", "", "User email")
+		name := fs.String("name", "", "Display name")
+		pass := fs.String("password", "", "Password (min 10 chars)")
+		isAdmin := fs.Bool("admin", false, "Grant platform administrator role")
+		allowSFTP := fs.Bool("allow-sftp", false, "Allow user to perform bulk file operations via SFTP")
+		stationsCSV := fs.String("stations", "", "Comma-separated allowed station slugs for non-admin users")
+		_ = fs.Parse(args[1:])
+
+		var allowed []string
+		for _, s := range strings.Split(*stationsCSV, ",") {
+			if clean := strings.TrimSpace(s); clean != "" {
+				allowed = append(allowed, clean)
+			}
+		}
+		store, err := state.Open(*dataDir, "localhost")
+		if err != nil {
+			fatal(err)
+		}
+		u, err := store.CreateUser(*email, *name, *pass, *isAdmin, *allowSFTP, allowed)
+		if err != nil {
+			fatal(err)
+		}
+		fmt.Printf("Created user %s (#%d, can_use_sftp=%v).\n", u.Email, u.ID, u.CanUseSFTP)
+
+	case "sftp":
+		fs := flag.NewFlagSet("user sftp", flag.ExitOnError)
+		dataDir := fs.String("data-dir", "/var/db/shostakovich", "Data directory")
+		email := fs.String("email", "", "User email")
+		enable := fs.Bool("enable", false, "Enable SFTP bulk file operations for this user")
+		disable := fs.Bool("disable", false, "Disable SFTP bulk file operations for this user")
+		sshKey := fs.String("ssh-key", "", "Optional SSH public key line (ssh-ed25519 ...) to attach to user")
+		_ = fs.Parse(args[1:])
+
+		if *enable == *disable && *sshKey == "" {
+			fatal(fmt.Errorf("specify --enable or --disable (and/or --ssh-key)"))
+		}
+		store, err := state.Open(*dataDir, "localhost")
+		if err != nil {
+			fatal(err)
+		}
+		targetToggle := *enable
+		if !*enable && !*disable {
+			for _, existing := range store.ListUsers() {
+				if strings.EqualFold(existing.Email, *email) {
+					targetToggle = existing.CanUseSFTP
+				}
+			}
+		}
+		u, err := store.SetUserSFTPAccess(*email, targetToggle, *sshKey)
+		if err != nil {
+			fatal(err)
+		}
+		fmt.Printf("Updated user %s: can_use_sftp=%v ssh_keys=%d\n", u.Email, u.CanUseSFTP, u.SSHKeyCount)
+
+	default:
+		fmt.Println("Usage: shostakovich user <list|create|sftp> [flags]")
+		os.Exit(1)
+	}
+}
+
+func runMetadataSubcommand(args []string) {
+	if len(args) == 0 || args[0] == "list" || strings.HasPrefix(args[0], "-") {
+		fs := flag.NewFlagSet("metadata list", flag.ExitOnError)
+		dataDir := fs.String("data-dir", "/var/db/shostakovich", "Data directory")
+		if len(args) > 0 && args[0] == "list" {
+			_ = fs.Parse(args[1:])
+		} else {
+			_ = fs.Parse(args)
+		}
+		store, err := state.Open(*dataDir, "localhost")
+		if err != nil {
+			fatal(err)
+		}
+		for _, svc := range store.ListMetadataServices() {
+			fmt.Printf("%-14s enabled=%-5v has_key=%-5v endpoint=%s\n",
+				svc.ServiceKey, svc.Enabled, svc.HasEncryptedAPIKey, svc.EndpointURL)
+		}
+		return
+	}
+
+	switch args[0] {
+	case "enable", "disable":
+		en := args[0] == "enable"
+		fs := flag.NewFlagSet("metadata "+args[0], flag.ExitOnError)
+		dataDir := fs.String("data-dir", "/var/db/shostakovich", "Data directory")
+		svc := fs.String("service", "", "Service key (musicbrainz, gnudb, lastfm)")
+		endpoint := fs.String("endpoint", "", "Optional endpoint URL override")
+		ua := fs.String("user-agent", "", "Required contact User-Agent for musicbrainz")
+		apiKey := fs.String("api-key", "", "Write-only API key for lastfm")
+		_ = fs.Parse(args[1:])
+
+		store, err := state.Open(*dataDir, "localhost")
+		if err != nil {
+			fatal(err)
+		}
+		updated, err := store.UpdateMetadataService(*svc, en, *endpoint, *ua, *apiKey)
+		if err != nil {
+			fatal(err)
+		}
+		fmt.Printf("Updated metadata service %s: enabled=%v\n", updated.ServiceKey, updated.Enabled)
+	default:
+		fmt.Println("Usage: shostakovich metadata [list|enable|disable] [flags]")
+		os.Exit(1)
+	}
+}
+
+func runBackupSubcommand(args []string) {
+	if len(args) == 0 {
+		fmt.Println("Usage: shostakovich backup <create|verify> [flags]")
+		os.Exit(1)
+	}
+	switch args[0] {
+	case "create":
+		fs := flag.NewFlagSet("backup create", flag.ExitOnError)
+		dataDir := fs.String("data-dir", "/var/db/shostakovich", "Data directory")
+		out := fs.String("out", "shostakovich-backup.tar.gz", "Destination .tar.gz path")
+		_ = fs.Parse(args[1:])
+		sum, err := ops.CreatePlatformBackup(*dataDir, *out)
+		if err != nil {
+			fatal(err)
+		}
+		fmt.Printf("Backup written to %s (sha256=%s)\n", *out, sum)
+	case "verify":
+		fs := flag.NewFlagSet("backup verify", flag.ExitOnError)
+		file := fs.String("file", "", "Backup .tar.gz path")
+		_ = fs.Parse(args[1:])
+		entries, err := ops.VerifyPlatformBackup(*file)
+		if err != nil {
+			fatal(err)
+		}
+		fmt.Printf("Backup archive valid (%d entries): %v\n", len(entries), entries)
+	default:
+		fmt.Println("Usage: shostakovich backup <create|verify> [flags]")
+		os.Exit(1)
+	}
+}
+
 func runStorageSubcommand(args []string) {
 	if len(args) == 0 {
 		fmt.Println("Usage: shostakovich storage <list|create|verify> [flags]")
@@ -751,11 +926,14 @@ func printUsage() {
 	fmt.Println("  dsp               Configure open broadcast DSP preset, encoder sharing, and DJ recording")
 	fmt.Println("  dj list|add       Manage Live DJ streamer accounts (Icecast SOURCE / HTTP PUT)")
 	fmt.Println("  lua list|set      Manage sandboxed Lua 5.4 hook slots (top..bottom)")
+	fmt.Println("  user list|create|sftp Manage users and per-user SFTP file-operations toggle")
 	fmt.Println("  storage list      List named Storage Locations and mount-sentinel health")
 	fmt.Println("  storage create    Register and verify an in-jail, off-jail, SFTP, or WebDAV location")
 	fmt.Println("  storage verify    Verify mount sentinels and remote reachability across all locations")
+	fmt.Println("  metadata          List or enable/disable opt-in MusicBrainz, GnuDB, and Last.fm")
+	fmt.Println("  backup            Create or verify a checksummed platform backup archive")
+	fmt.Println("  import-dry-run    Dry-run station JSON migration & Liquidsoap->Lua cookbook")
 	fmt.Println("  migrate           Apply embedded PostgreSQL schema migrations")
-	fmt.Println("  metadata          List opt-in MusicBrainz, GnuDB, and Last.fm status (off by default)")
 	fmt.Println("  storage-example   Print sample FreeBSD ZFS off-jail preparation commands")
 	fmt.Println("  version           Print version information")
 }

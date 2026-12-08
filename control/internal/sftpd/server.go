@@ -1,11 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-// Package sftpd embeds a station-scoped SSH/SFTP server inside shostakovich-control
-// for bulk Artist -> Album -> Track management without requiring OS-level shell
-// accounts inside the FreeBSD jail or Linux chroot.
+// Package sftpd embeds a unified-account SSH/SFTP server inside shostakovich-control
+// for bulk Artist -> Album -> Track file management.
+//
+// Unlike AzuraCast (which forces operators to create separate per-station SFTP user
+// accounts), Shostakovich authenticates regular Shostakovich users directly (`email` +
+// normal password or SSH public key on their user profile) whenever their per-user
+// `can_use_sftp` toggle ("Allow file operations via SFTP") is enabled, presenting a
+// virtual multi-station directory tree (`/<station_slug>/Artist/Album/Track`) scoped
+// strictly to the stations that user is permitted to manage.
 package sftpd
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -16,42 +23,70 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/pkg/sftp"
 	"golang.org/x/crypto/ssh"
 )
 
-// AuthResult describes the chrooted station root granted after SSH authentication.
-type AuthResult struct {
+// StationMount maps one station slug into the user's virtual SFTP root (`/<StationSlug>/...`).
+type StationMount struct {
 	StationSlug string
 	RootDir     string
 	ReadOnly    bool
 }
 
-// Authenticator validates an SSH login (`<station_slug>:<email>` + password) and
-// returns the isolated filesystem root for that station.
-type Authenticator func(stationSlug, email, password string) (*AuthResult, error)
+// SessionGrant describes the stations accessible to an authenticated Shostakovich user over SFTP.
+// If PinnedStation is non-empty (e.g. when logging in via optional `<station>:<email>` shortcut),
+// `/` maps directly to that single station; otherwise `/` is a virtual directory listing each
+// station in `Mounts` as `/<station_slug>/`.
+type SessionGrant struct {
+	Email         string
+	PinnedStation string
+	Mounts        map[string]StationMount
+}
+
+// PasswordAuthenticator authenticates an SFTP login by normal user email (or optional
+// `<station>:<email>`) and normal Shostakovich password, enforcing `user.CanUseSFTP`.
+type PasswordAuthenticator func(loginUser, password string) (*SessionGrant, error)
+
+// PublicKeyAuthenticator authenticates an SFTP login by normal user email (or optional
+// `<station>:<email>`) and SSH public key attached to their user profile, enforcing `user.CanUseSFTP`.
+type PublicKeyAuthenticator func(loginUser string, pubKey ssh.PublicKey) (*SessionGrant, error)
 
 // MutationHook is invoked whenever an SFTP session finishes uploading, renaming,
-// or deleting media inside a station's root so an immediate library scan can be queued.
+// or deleting media inside a station's root so an immediate library & BS.1770 scan is queued.
 type MutationHook func(stationSlug string)
 
-// Server runs an embedded SSH2 SFTP subsystem listener.
+// Server runs an embedded SSH-2 SFTP-only subsystem listener (no shell, no exec, no port forwarding).
 type Server struct {
 	hostSigner   ssh.Signer
 	hostAuthLine string
-	auth         Authenticator
+	passAuth     PasswordAuthenticator
+	pubKeyAuth   PublicKeyAuthenticator
 	onMutation   MutationHook
 
-	mu       sync.Mutex
-	listener net.Listener
+	mu           sync.Mutex
+	listener     net.Listener
+	failedByHost map[string]failWindow
 }
 
-// NewServer loads or generates the persistent Ed25519 SSH host key in `hostKeyPath`
-// and prepares the embedded SFTP server.
-func NewServer(hostKeyPath string, auth Authenticator, onMutation MutationHook) (*Server, error) {
+type failWindow struct {
+	count       int
+	blockedTill time.Time
+}
+
+// NewUnifiedServer loads or generates the persistent Ed25519 SSH host key in `hostKeyPath`
+// and prepares the unified-account SFTP server with password + public-key auth and brute-force throttling.
+func NewUnifiedServer(
+	hostKeyPath string,
+	passAuth PasswordAuthenticator,
+	pubKeyAuth PublicKeyAuthenticator,
+	onMutation MutationHook,
+) (*Server, error) {
 	signer, err := loadOrCreateEd25519HostKey(hostKeyPath)
 	if err != nil {
 		return nil, err
@@ -60,9 +95,21 @@ func NewServer(hostKeyPath string, auth Authenticator, onMutation MutationHook) 
 	return &Server{
 		hostSigner:   signer,
 		hostAuthLine: authLine,
-		auth:         auth,
+		passAuth:     passAuth,
+		pubKeyAuth:   pubKeyAuth,
 		onMutation:   onMutation,
+		failedByHost: make(map[string]failWindow),
 	}, nil
+}
+
+// SplitOptionalStationLogin parses either a direct email login (`anne@skydancer.net` ->
+// station="", email="anne@skydancer.net") or an optional `<station_slug>:<email>` shortcut.
+func SplitOptionalStationLogin(login string) (stationSlug, email string) {
+	login = strings.TrimSpace(login)
+	if idx := strings.IndexByte(login, ':'); idx > 0 && idx < len(login)-1 {
+		return strings.ToLower(strings.TrimSpace(login[:idx])), strings.TrimSpace(login[idx+1:])
+	}
+	return "", login
 }
 
 // HostAuthorizedKeyLine returns the public `ssh-ed25519 ...` line for client verification.
@@ -79,7 +126,7 @@ func (s *Server) ListenAndServe(ctx context.Context, listenAddr string) error {
 	return s.ServeListener(ctx, ln)
 }
 
-// ServeListener accepts SSH/SFTP connections on `ln` until ctx is cancelled or Close is called.
+// ServeListener accepts SSH/SFTP connections on `ln` until ctx is cancelled.
 func (s *Server) ServeListener(ctx context.Context, ln net.Listener) error {
 	s.mu.Lock()
 	s.listener = ln
@@ -102,23 +149,76 @@ func (s *Server) ServeListener(ctx context.Context, ln net.Listener) error {
 	}
 }
 
+func (s *Server) isRateLimited(remoteHost string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	w, ok := s.failedByHost[remoteHost]
+	if !ok {
+		return false
+	}
+	if time.Now().After(w.blockedTill) {
+		if w.count >= 8 {
+			delete(s.failedByHost, remoteHost)
+		}
+		return false
+	}
+	return w.count >= 8
+}
+
+func (s *Server) recordAuthOutcome(remoteHost string, success bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if success {
+		delete(s.failedByHost, remoteHost)
+		return
+	}
+	w := s.failedByHost[remoteHost]
+	w.count++
+	if w.count >= 8 {
+		w.blockedTill = time.Now().Add(2 * time.Minute)
+	}
+	s.failedByHost[remoteHost] = w
+}
+
 func (s *Server) handleConn(rawConn net.Conn) {
 	defer rawConn.Close()
 
-	var granted *AuthResult
+	remoteHost, _, _ := net.SplitHostPort(rawConn.RemoteAddr().String())
+	if s.isRateLimited(remoteHost) {
+		return
+	}
+
+	var granted *SessionGrant
 	sshCfg := &ssh.ServerConfig{
+		MaxAuthTries: 4,
 		PasswordCallback: func(c ssh.ConnMetadata, pass []byte) (*ssh.Permissions, error) {
-			slug, email, ok := splitStationLogin(c.User())
-			if !ok {
-				return nil, errors.New("sftpd: username must be <station_slug>:<email>")
+			if s.passAuth == nil || s.isRateLimited(remoteHost) {
+				return nil, errors.New("sftpd: password authentication unavailable")
 			}
-			res, err := s.auth(slug, email, string(pass))
+			res, err := s.passAuth(c.User(), string(pass))
 			if err != nil {
+				s.recordAuthOutcome(remoteHost, false)
 				return nil, err
 			}
+			s.recordAuthOutcome(remoteHost, true)
 			granted = res
 			return &ssh.Permissions{}, nil
 		},
+	}
+	if s.pubKeyAuth != nil {
+		sshCfg.PublicKeyCallback = func(c ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
+			if s.isRateLimited(remoteHost) {
+				return nil, errors.New("sftpd: rate limited")
+			}
+			res, err := s.pubKeyAuth(c.User(), key)
+			if err != nil {
+				s.recordAuthOutcome(remoteHost, false)
+				return nil, err
+			}
+			s.recordAuthOutcome(remoteHost, true)
+			granted = res
+			return &ssh.Permissions{}, nil
+		}
 	}
 	sshCfg.AddHostKey(s.hostSigner)
 
@@ -129,12 +229,7 @@ func (s *Server) handleConn(rawConn net.Conn) {
 	defer sshConn.Close()
 	go ssh.DiscardRequests(reqs)
 
-	fsHandler := &chrootHandler{
-		stationSlug: granted.StationSlug,
-		rootDir:     filepath.Clean(granted.RootDir),
-		readOnly:    granted.ReadOnly,
-		onMutation:  s.onMutation,
-	}
+	fsHandler := newVirtualHandler(*granted, s.onMutation)
 	handlers := sftp.Handlers{
 		FileGet:  fsHandler,
 		FilePut:  fsHandler,
@@ -143,8 +238,9 @@ func (s *Server) handleConn(rawConn net.Conn) {
 	}
 
 	for newChan := range chans {
+		// Reject tcpip-forward, direct-tcpip, x11, etc. — ONLY session channel for SFTP subsystem is allowed.
 		if newChan.ChannelType() != "session" {
-			_ = newChan.Reject(ssh.UnknownChannelType, "only session channels permitted")
+			_ = newChan.Reject(ssh.UnknownChannelType, "only sftp session channels permitted")
 			continue
 		}
 		channel, requests, err := newChan.Accept()
@@ -163,6 +259,7 @@ func (s *Server) serveSessionChannel(channel ssh.Channel, requests <-chan *ssh.R
 
 	go func() {
 		for req := range requests {
+			// Strictly reject "shell", "exec", "pty-req" — ONLY subsystem "sftp" is accepted!
 			accepted := false
 			if req.Type == "subsystem" && len(req.Payload) >= 4 && string(req.Payload[4:]) == "sftp" {
 				accepted = true
@@ -174,50 +271,97 @@ func (s *Server) serveSessionChannel(channel ssh.Channel, requests <-chan *ssh.R
 		}
 	}()
 
-	<-sftpStarted
+	select {
+	case <-sftpStarted:
+	case <-time.After(10 * time.Second):
+		return
+	}
+
 	reqSrv := sftp.NewRequestServer(channel, handlers)
 	if err := reqSrv.Serve(); errors.Is(err, io.EOF) {
 		_ = reqSrv.Close()
 	}
 }
 
-// splitStationLogin parses `<station_slug>:<email>` (e.g. `classical:anne@skydancer.net`).
-func splitStationLogin(user string) (stationSlug, email string, ok bool) {
-	idx := strings.IndexByte(user, ':')
-	if idx <= 0 || idx >= len(user)-1 {
-		return "", "", false
-	}
-	slug := strings.TrimSpace(user[:idx])
-	em := strings.TrimSpace(user[idx+1:])
-	if slug == "" || em == "" {
-		return "", "", false
-	}
-	return slug, em, true
+type virtualHandler struct {
+	pinnedStation string
+	mounts        map[string]StationMount
+	onMutation    MutationHook
 }
 
-type chrootHandler struct {
-	stationSlug string
-	rootDir     string
-	readOnly    bool
-	onMutation  MutationHook
+func newVirtualHandler(grant SessionGrant, onMutation MutationHook) *virtualHandler {
+	cleanMounts := make(map[string]StationMount, len(grant.Mounts))
+	for k, m := range grant.Mounts {
+		m.RootDir = filepath.Clean(m.RootDir)
+		cleanMounts[strings.ToLower(k)] = m
+	}
+	return &virtualHandler{
+		pinnedStation: strings.ToLower(strings.TrimSpace(grant.PinnedStation)),
+		mounts:        cleanMounts,
+		onMutation:    onMutation,
+	}
 }
 
-// resolve strictly confines virtual SFTP paths inside h.rootDir and rejects symlinks
-// escaping outside h.rootDir.
-func (h *chrootHandler) resolve(virtualPath string) (string, error) {
-	cleanVirt := filepath.FromSlash("/" + strings.TrimLeft(strings.ReplaceAll(virtualPath, "\\", "/"), "/"))
-	candidate := filepath.Clean(filepath.Join(h.rootDir, cleanVirt))
-	if candidate != h.rootDir && !strings.HasPrefix(candidate, h.rootDir+string(os.PathSeparator)) {
+type resolvedTarget struct {
+	isVirtualRoot bool
+	mount         StationMount
+	realPath      string
+}
+
+func (h *virtualHandler) resolve(virtualPath string) (resolvedTarget, error) {
+	slashPath := "/" + strings.TrimLeft(strings.ReplaceAll(virtualPath, "\\", "/"), "/")
+	cleanSlash := filepath.ToSlash(filepath.Clean(filepath.FromSlash(slashPath)))
+	if cleanSlash == "." {
+		cleanSlash = "/"
+	}
+
+	if h.pinnedStation != "" {
+		m, ok := h.mounts[h.pinnedStation]
+		if !ok {
+			return resolvedTarget{}, sftp.ErrSSHFxPermissionDenied
+		}
+		realPath, err := confineInsideRoot(m.RootDir, cleanSlash)
+		if err != nil {
+			return resolvedTarget{}, err
+		}
+		return resolvedTarget{mount: m, realPath: realPath}, nil
+	}
+
+	if cleanSlash == "/" {
+		return resolvedTarget{isVirtualRoot: true}, nil
+	}
+
+	trimmed := strings.TrimPrefix(cleanSlash, "/")
+	var slug, subRel string
+	if idx := strings.IndexByte(trimmed, '/'); idx >= 0 {
+		slug = strings.ToLower(trimmed[:idx])
+		subRel = trimmed[idx:]
+	} else {
+		slug = strings.ToLower(trimmed)
+		subRel = "/"
+	}
+
+	m, ok := h.mounts[slug]
+	if !ok {
+		return resolvedTarget{}, sftp.ErrSSHFxNoSuchFile
+	}
+	realPath, err := confineInsideRoot(m.RootDir, subRel)
+	if err != nil {
+		return resolvedTarget{}, err
+	}
+	return resolvedTarget{mount: m, realPath: realPath}, nil
+}
+
+func confineInsideRoot(rootDir string, relSlash string) (string, error) {
+	candidate := filepath.Clean(filepath.Join(rootDir, filepath.FromSlash(relSlash)))
+	if candidate != rootDir && !strings.HasPrefix(candidate, rootDir+string(os.PathSeparator)) {
 		return "", sftp.ErrSSHFxPermissionDenied
 	}
-
-	// Prevent hidden mount-sentinel tampering over SFTP
 	if strings.EqualFold(filepath.Base(candidate), ".shostakovich-sentinel") {
 		return "", sftp.ErrSSHFxPermissionDenied
 	}
 
-	// Verify existing ancestor path does not traverse symlinks outside h.rootDir
-	realRoot, err := filepath.EvalSymlinks(h.rootDir)
+	realRoot, err := filepath.EvalSymlinks(rootDir)
 	if err != nil {
 		return "", sftp.ErrSSHFxFailure
 	}
@@ -233,23 +377,26 @@ func (h *chrootHandler) resolve(virtualPath string) (string, error) {
 	return candidate, nil
 }
 
-func (h *chrootHandler) Fileread(r *sftp.Request) (io.ReaderAt, error) {
-	realPath, err := h.resolve(r.Filepath)
+func (h *virtualHandler) Fileread(r *sftp.Request) (io.ReaderAt, error) {
+	t, err := h.resolve(r.Filepath)
 	if err != nil {
 		return nil, err
 	}
-	return os.Open(realPath)
-}
-
-func (h *chrootHandler) Filewrite(r *sftp.Request) (io.WriterAt, error) {
-	if h.readOnly {
+	if t.isVirtualRoot {
 		return nil, sftp.ErrSSHFxPermissionDenied
 	}
-	realPath, err := h.resolve(r.Filepath)
+	return os.Open(t.realPath)
+}
+
+func (h *virtualHandler) Filewrite(r *sftp.Request) (io.WriterAt, error) {
+	t, err := h.resolve(r.Filepath)
 	if err != nil {
 		return nil, err
 	}
-	if err := os.MkdirAll(filepath.Dir(realPath), 0o750); err != nil {
+	if t.isVirtualRoot || t.mount.ReadOnly {
+		return nil, sftp.ErrSSHFxPermissionDenied
+	}
+	if err := os.MkdirAll(filepath.Dir(t.realPath), 0o750); err != nil {
 		return nil, err
 	}
 	flags := os.O_WRONLY | os.O_CREATE
@@ -260,13 +407,13 @@ func (h *chrootHandler) Filewrite(r *sftp.Request) (io.WriterAt, error) {
 	if pflags.Excl {
 		flags |= os.O_EXCL
 	}
-	f, err := os.OpenFile(realPath, flags, 0o640)
+	f, err := os.OpenFile(t.realPath, flags, 0o640)
 	if err != nil {
 		return nil, err
 	}
 	return &notifyingFileWriter{
 		File:        f,
-		stationSlug: h.stationSlug,
+		stationSlug: t.mount.StationSlug,
 		onMutation:  h.onMutation,
 	}, nil
 }
@@ -285,56 +432,70 @@ func (w *notifyingFileWriter) Close() error {
 	return err
 }
 
-func (h *chrootHandler) Filecmd(r *sftp.Request) error {
-	if h.readOnly {
-		return sftp.ErrSSHFxPermissionDenied
-	}
-	realPath, err := h.resolve(r.Filepath)
+func (h *virtualHandler) Filecmd(r *sftp.Request) error {
+	t, err := h.resolve(r.Filepath)
 	if err != nil {
 		return err
+	}
+	if t.isVirtualRoot || t.mount.ReadOnly {
+		return sftp.ErrSSHFxPermissionDenied
 	}
 
 	switch r.Method {
 	case "Setstat":
 		return nil
 	case "Mkdir":
-		return os.MkdirAll(realPath, 0o750)
+		return os.MkdirAll(t.realPath, 0o750)
 	case "Rmdir", "Remove":
-		if realPath == h.rootDir {
+		if t.realPath == t.mount.RootDir {
 			return sftp.ErrSSHFxPermissionDenied
 		}
-		if err := os.Remove(realPath); err != nil {
+		if err := os.Remove(t.realPath); err != nil {
 			return err
 		}
 		if h.onMutation != nil {
-			h.onMutation(h.stationSlug)
+			h.onMutation(t.mount.StationSlug)
 		}
 		return nil
 	case "Rename":
-		realTarget, err := h.resolve(r.Target)
+		dst, err := h.resolve(r.Target)
 		if err != nil {
 			return err
 		}
-		if realPath == h.rootDir || realTarget == h.rootDir {
+		if dst.isVirtualRoot || dst.mount.ReadOnly || dst.mount.StationSlug != t.mount.StationSlug {
 			return sftp.ErrSSHFxPermissionDenied
 		}
-		if err := os.MkdirAll(filepath.Dir(realTarget), 0o750); err != nil {
+		if t.realPath == t.mount.RootDir || dst.realPath == dst.mount.RootDir {
+			return sftp.ErrSSHFxPermissionDenied
+		}
+		if err := os.MkdirAll(filepath.Dir(dst.realPath), 0o750); err != nil {
 			return err
 		}
-		if err := os.Rename(realPath, realTarget); err != nil {
+		if err := os.Rename(t.realPath, dst.realPath); err != nil {
 			return err
 		}
 		if h.onMutation != nil {
-			h.onMutation(h.stationSlug)
+			h.onMutation(t.mount.StationSlug)
 		}
 		return nil
 	case "Symlink":
-		// Symlinks over SFTP are strictly prohibited to prevent chroot escape.
 		return sftp.ErrSSHFxPermissionDenied
 	default:
 		return sftp.ErrSSHFxOpUnsupported
 	}
 }
+
+type virtualDirInfo struct {
+	name    string
+	modTime time.Time
+}
+
+func (v virtualDirInfo) Name() string       { return v.name }
+func (v virtualDirInfo) Size() int64        { return 0 }
+func (v virtualDirInfo) Mode() os.FileMode  { return os.ModeDir | 0o755 }
+func (v virtualDirInfo) ModTime() time.Time { return v.modTime }
+func (v virtualDirInfo) IsDir() bool        { return true }
+func (v virtualDirInfo) Sys() any           { return nil }
 
 type listerAt []os.FileInfo
 
@@ -349,15 +510,40 @@ func (l listerAt) ListAt(ls []os.FileInfo, offset int64) (int, error) {
 	return n, nil
 }
 
-func (h *chrootHandler) Filelist(r *sftp.Request) (sftp.ListerAt, error) {
-	realPath, err := h.resolve(r.Filepath)
+func (h *virtualHandler) Filelist(r *sftp.Request) (sftp.ListerAt, error) {
+	t, err := h.resolve(r.Filepath)
 	if err != nil {
 		return nil, err
 	}
 
+	if t.isVirtualRoot {
+		now := time.Now().UTC()
+		switch r.Method {
+		case "Stat", "Lstat":
+			return listerAt{virtualDirInfo{name: "/", modTime: now}}, nil
+		case "List":
+			slugs := make([]string, 0, len(h.mounts))
+			for slug := range h.mounts {
+				slugs = append(slugs, slug)
+			}
+			sort.Strings(slugs)
+			infos := make([]os.FileInfo, 0, len(slugs))
+			for _, slug := range slugs {
+				mtime := now
+				if st, err := os.Stat(h.mounts[slug].RootDir); err == nil {
+					mtime = st.ModTime()
+				}
+				infos = append(infos, virtualDirInfo{name: slug, modTime: mtime})
+			}
+			return listerAt(infos), nil
+		default:
+			return nil, sftp.ErrSSHFxOpUnsupported
+		}
+	}
+
 	switch r.Method {
 	case "List":
-		entries, err := os.ReadDir(realPath)
+		entries, err := os.ReadDir(t.realPath)
 		if err != nil {
 			return nil, err
 		}
@@ -373,7 +559,7 @@ func (h *chrootHandler) Filelist(r *sftp.Request) (sftp.ListerAt, error) {
 		return listerAt(infos), nil
 
 	case "Stat", "Lstat":
-		info, err := os.Lstat(realPath)
+		info, err := os.Lstat(t.realPath)
 		if err != nil {
 			return nil, err
 		}
@@ -382,6 +568,15 @@ func (h *chrootHandler) Filelist(r *sftp.Request) (sftp.ListerAt, error) {
 	default:
 		return nil, sftp.ErrSSHFxOpUnsupported
 	}
+}
+
+// PublicKeysEqual compares an incoming SSH public key against an authorized_keys line.
+func PublicKeysEqual(candidate ssh.PublicKey, authorizedKeyLine string) bool {
+	parsed, _, _, _, err := ssh.ParseAuthorizedKey([]byte(strings.TrimSpace(authorizedKeyLine)))
+	if err != nil {
+		return false
+	}
+	return bytes.Equal(candidate.Marshal(), parsed.Marshal())
 }
 
 func loadOrCreateEd25519HostKey(hostKeyPath string) (ssh.Signer, error) {

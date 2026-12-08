@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Shostakovich Public Radio Player</title>
+  <link rel="stylesheet" href="/ui/styles.css">
+</head>
+<body>
+  <div id="player-app" class="main" style="max-width:680px;margin:2.5rem auto"></div>
+  <script type="module">
+    import { createApp, reactive, onMounted } from "/ui/vendor/vue.esm-browser.prod.js";
+    const slug = window.location.pathname.split("/").filter(Boolean).pop() || "default";
+    createApp({
+      setup() {
+        const st = reactive({ np: null, activeStream: "", err: "" });
+        async function poll() {
+          try {
+            const r = await fetch(`/${slug}/nowplaying.json`);
+            if (!r.ok) throw new Error("Station stream standby");
+            st.np = await r.json();
+            if (!st.activeStream && st.np.mounts?.length) {
+              const def = st.np.mounts.find((m) => m.is_default) || st.np.mounts[0];
+              st.activeStream = window.location.protocol === "https:" ? def.listen_url_https : def.listen_url_http;
+            }
+            st.err = "";
+          } catch (e) {
+            st.err = e.message;
+          }
+        }
+        onMounted(() => {
+          poll();
+          setInterval(poll, 4000);
+        });
+        return { st, slug };
+      },
+      template: `
+        <div class="card">
+          <div class="between">
+            <h2>{{ st.np?.station_name || slug }}</h2>
+            <span class="badge ok" v-if="st.np?.is_live_dj">LIVE DJ: {{ st.np.live_dj_name }}</span>
+            <span class="badge" v-else-if="st.np?.now_playing_playlist">{{ st.np.now_playing_playlist }}</span>
+          </div>
+          <div style="margin:1rem 0" v-if="st.np">
+            <div style="font-size:1.25rem;font-weight:700">{{ st.np.now_playing_title }}</div>
+            <div class="muted">{{ st.np.now_playing_artist }} <span v-if="st.np.now_playing_album">&mdash; {{ st.np.now_playing_album }}</span></div>
+            <div class="muted" v-if="st.np.unit_track_total > 1">
+              Whole-Work Progress: Movement / Track {{ st.np.unit_track_index }} of {{ st.np.unit_track_total }}
+            </div>
+          </div>
+          <p class="muted" v-if="st.err">{{ st.err }}</p>
+          <div v-if="st.np?.mounts?.length">
+            <label>Select Stream Format</label>
+            <select v-model="st.activeStream">
+              <option v-for="m in st.np.mounts" :key="m.mount_path" :value="m.listen_url_http">
+                {{ m.display_name }} ({{ m.listen_url_http }})
+              </option>
+            </select>
+            <audio controls autoplay style="width:100%;margin-top:0.5rem" :src="st.activeStream"></audio>
+          </div>
+        </div>
+      `,
+    }).mount("#player-app");
+  </script>
+</body>
+</html>

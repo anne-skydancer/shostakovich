@@ -1,0 +1,34 @@
+#!/usr/bin/make -f
+# SPDX-License-Identifier: GPL-3.0-only
+
+export CGO_ENABLED = 0
+
+%:
+	dh $@
+
+override_dh_auto_build:
+	cd engine && cargo build --release --offline --locked
+	mkdir -p bin
+	cd control && go build -mod=vendor -trimpath -o ../bin/shostakovich-control      ./cmd/shostakovich-control
+	cd control && go build -mod=vendor -trimpath -o ../bin/shostakovich-runner       ./cmd/shostakovich-runner
+	cd control && go build -mod=vendor -trimpath -o ../bin/shostakovich-nginx-reload ./cmd/shostakovich-nginx-reload
+	cd control && go build -mod=vendor -trimpath -o ../bin/shostakovich              ./cmd/shostakovich
+
+override_dh_auto_test:
+	cd engine && cargo test --release --offline --locked
+	cd control && go test -mod=vendor ./...
+
+override_dh_auto_install:
+	install -Dm755 engine/target/release/shostakovich-engine debian/shostakovich/usr/bin/shostakovich-engine
+	install -Dm755 bin/shostakovich-control                  debian/shostakovich/usr/bin/shostakovich-control
+	install -Dm755 bin/shostakovich-runner                   debian/shostakovich/usr/bin/shostakovich-runner
+	install -Dm755 bin/shostakovich-nginx-reload             debian/shostakovich/usr/bin/shostakovich-nginx-reload
+	install -Dm755 bin/shostakovich                          debian/shostakovich/usr/bin/shostakovich
+	install -Dm755 packaging/s6/shostakovich-control/run      debian/shostakovich/usr/share/shostakovich/init/s6/shostakovich-control/run
+	install -Dm755 packaging/s6/shostakovich-runner/run       debian/shostakovich/usr/share/shostakovich/init/s6/shostakovich-runner/run
+	install -Dm644 packaging/dinit/shostakovich-control       debian/shostakovich/usr/share/shostakovich/init/dinit/shostakovich-control
+	install -Dm644 packaging/dinit/shostakovich-runner        debian/shostakovich/usr/share/shostakovich/init/dinit/shostakovich-runner
+	install -Dm755 packaging/openrc/shostakovich-control.initd debian/shostakovich/usr/share/shostakovich/init/openrc/shostakovich-control
+	install -Dm755 packaging/openrc/shostakovich-runner.initd  debian/shostakovich/usr/share/shostakovich/init/openrc/shostakovich-runner
+	install -Dm644 packaging/systemd/shostakovich-control.service debian/shostakovich/lib/systemd/system/shostakovich-control.service
+	install -Dm644 packaging/systemd/shostakovich-runner.service  debian/shostakovich/lib/systemd/system/shostakovich-runner.service
