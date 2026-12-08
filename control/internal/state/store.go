@@ -2028,6 +2028,246 @@ func (s *Store) DeleteMediaPath(stationSlug, relPath string) (*Station, error) {
 	return &stCopy, nil
 }
 
+// MediaFolderEntry represents a subfolder row inside the dedicated Music Files directory explorer.
+type MediaFolderEntry struct {
+	Name           string `json:"name"`
+	RelativePath   string `json:"relative_path"`
+	SubfolderCount int    `json:"subfolder_count"`
+	TrackCount     int    `json:"track_count"`
+}
+
+// MediaFileEntry represents an audio file row inside the dedicated Music Files directory explorer.
+type MediaFileEntry struct {
+	FileName         string   `json:"file_name"`
+	RelativePath     string   `json:"relative_path"`
+	SizeBytes        int64    `json:"size_bytes"`
+	Title            string   `json:"title"`
+	Artist           string   `json:"artist"`
+	Composer         string   `json:"composer"`
+	Album            string   `json:"album"`
+	DiscNumber       int      `json:"disc_number"`
+	TrackNumber      int      `json:"track_number"`
+	TrackLUFS        *float32 `json:"track_lufs,omitempty"`
+	IsEncrypted      bool     `json:"is_encrypted"`
+	IsClipped        bool     `json:"is_clipped"`
+	ClippedPlayCount uint16   `json:"clipped_play_count"`
+	CueInFrames48k   *uint64  `json:"cue_in_frames_48k,omitempty"`
+	CueOutFrames48k  *uint64  `json:"cue_out_frames_48k,omitempty"`
+	CrossfadeMs      *uint32  `json:"crossfade_ms,omitempty"`
+}
+
+// MediaDirectoryListing is returned by BrowseMediaDirectory for the Music Files explorer panel.
+type MediaDirectoryListing struct {
+	CurrentDir string             `json:"current_dir"`
+	AllFolders []string           `json:"all_folders"`
+	TotalFiles int                `json:"total_files"`
+	TotalBytes int64              `json:"total_bytes"`
+	Folders    []MediaFolderEntry `json:"folders"`
+	Files      []MediaFileEntry   `json:"files"`
+}
+
+// BrowseMediaDirectory lists folders (including empty newly-created folders) and audio files inside
+// `relativeDir` (or across all subdirectories when `searchQuery` is non-empty).
+func (s *Store) BrowseMediaDirectory(stationSlug, relativeDir, searchQuery string) (*MediaDirectoryListing, error) {
+	st, err := s.GetStation(stationSlug)
+	if err != nil {
+		return nil, err
+	}
+	cleanDir := ""
+	if strings.TrimSpace(relativeDir) != "" {
+		var dirErr error
+		cleanDir, _, dirErr = resolveConfinedMediaPath(st.MediaDir, relativeDir)
+		if dirErr != nil {
+			return nil, dirErr
+		}
+	}
+
+	cat := scanAndOverlayCatalog(*st)
+	trackByRel := make(map[string]playlist.TrackEntry)
+	for _, alb := range cat.Albums {
+		for _, t := range alb.Tracks {
+			trackByRel[strings.ToLower(t.RelativePath)] = t
+		}
+	}
+
+	audioExt := map[string]bool{
+		".flac": true, ".wav": true, ".aiff": true, ".aif": true,
+		".mp3": true, ".ogg": true, ".opus": true, ".m4a": true,
+		".aac": true, ".m4p": true,
+	}
+
+	allFolders := make([]string, 0)
+	type diskAudio struct {
+		rel  string
+		name string
+		size int64
+	}
+	allAudio := make([]diskAudio, 0)
+	var totalBytes int64
+
+	rootClean := filepath.Clean(st.MediaDir)
+	_ = filepath.Walk(rootClean, func(p string, info os.FileInfo, walkErr error) error {
+		if walkErr != nil || p == rootClean {
+			return nil
+		}
+		base := info.Name()
+		if strings.HasPrefix(base, ".") {
+			if info.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		relLocal, rErr := filepath.Rel(rootClean, p)
+		if rErr != nil {
+			return nil
+		}
+		relSlash := filepath.ToSlash(relLocal)
+		if info.IsDir() {
+			allFolders = append(allFolders, relSlash)
+			return nil
+		}
+		ext := strings.ToLower(filepath.Ext(base))
+		if audioExt[ext] {
+			totalBytes += info.Size()
+			allAudio = append(allAudio, diskAudio{
+				rel:  relSlash,
+				name: base,
+				size: info.Size(),
+			})
+		}
+		return nil
+	})
+	sort.Strings(allFolders)
+
+	q := strings.ToLower(strings.TrimSpace(searchQuery))
+	out := &MediaDirectoryListing{
+		CurrentDir: cleanDir,
+		AllFolders: allFolders,
+		TotalFiles: len(allAudio),
+		TotalBytes: totalBytes,
+		Folders:    make([]MediaFolderEntry, 0),
+		Files:      make([]MediaFileEntry, 0),
+	}
+
+	countFolderStats := func(fdRel string) (subs int, tracks int) {
+		pref := fdRel + "/"
+		for _, sub := range allFolders {
+			if strings.HasPrefix(sub, pref) && !strings.Contains(sub[len(pref):], "/") {
+				subs++
+			}
+		}
+		for _, af := range allAudio {
+			if strings.HasPrefix(af.rel, pref) {
+				tracks++
+			}
+		}
+		return
+	}
+
+	buildFileEntry := func(af diskAudio) MediaFileEntry {
+		fe := MediaFileEntry{
+			FileName:     af.name,
+			RelativePath: af.rel,
+			SizeBytes:    af.size,
+			Title:        strings.TrimSuffix(af.name, filepath.Ext(af.name)),
+			DiscNumber:   1,
+			TrackNumber:  1,
+		}
+		if trk, ok := trackByRel[strings.ToLower(af.rel)]; ok {
+			if trk.Title != "" {
+				fe.Title = trk.Title
+			}
+			fe.Artist = trk.Artist
+			fe.Composer = trk.Composer
+			fe.Album = trk.Album
+			fe.DiscNumber = trk.DiscNumber
+			fe.TrackNumber = trk.TrackNumber
+			fe.TrackLUFS = trk.TrackLUFS
+			fe.IsEncrypted = trk.IsEncrypted
+			fe.IsClipped = trk.IsClipped
+			fe.ClippedPlayCount = trk.ClippedPlayCount
+			fe.CueInFrames48k = trk.CueInFrames48k
+			fe.CueOutFrames48k = trk.CueOutFrames48k
+			fe.CrossfadeMs = trk.CrossfadeMs
+		}
+		return fe
+	}
+
+	if q != "" {
+		for _, fd := range allFolders {
+			if strings.Contains(strings.ToLower(fd), q) {
+				subs, trks := countFolderStats(fd)
+				out.Folders = append(out.Folders, MediaFolderEntry{
+					Name:           fd,
+					RelativePath:   fd,
+					SubfolderCount: subs,
+					TrackCount:     trks,
+				})
+			}
+		}
+		for _, af := range allAudio {
+			fe := buildFileEntry(af)
+			if strings.Contains(strings.ToLower(fe.RelativePath), q) ||
+				strings.Contains(strings.ToLower(fe.Title), q) ||
+				strings.Contains(strings.ToLower(fe.Artist), q) ||
+				strings.Contains(strings.ToLower(fe.Album), q) ||
+				strings.Contains(strings.ToLower(fe.Composer), q) {
+				out.Files = append(out.Files, fe)
+			}
+		}
+	} else {
+		pref := ""
+		if cleanDir != "" {
+			pref = cleanDir + "/"
+		}
+		for _, fd := range allFolders {
+			if cleanDir == "" {
+				if !strings.Contains(fd, "/") {
+					subs, trks := countFolderStats(fd)
+					out.Folders = append(out.Folders, MediaFolderEntry{
+						Name:           fd,
+						RelativePath:   fd,
+						SubfolderCount: subs,
+						TrackCount:     trks,
+					})
+				}
+			} else if strings.HasPrefix(fd, pref) {
+				rest := fd[len(pref):]
+				if rest != "" && !strings.Contains(rest, "/") {
+					subs, trks := countFolderStats(fd)
+					out.Folders = append(out.Folders, MediaFolderEntry{
+						Name:           rest,
+						RelativePath:   fd,
+						SubfolderCount: subs,
+						TrackCount:     trks,
+					})
+				}
+			}
+		}
+		for _, af := range allAudio {
+			parent := ""
+			if idx := strings.LastIndex(af.rel, "/"); idx >= 0 {
+				parent = af.rel[:idx]
+			}
+			if parent == cleanDir {
+				out.Files = append(out.Files, buildFileEntry(af))
+			}
+		}
+	}
+
+	sort.SliceStable(out.Files, func(i, j int) bool {
+		a, b := out.Files[i], out.Files[j]
+		if a.DiscNumber != b.DiscNumber {
+			return a.DiscNumber < b.DiscNumber
+		}
+		if a.TrackNumber != b.TrackNumber {
+			return a.TrackNumber < b.TrackNumber
+		}
+		return a.RelativePath < b.RelativePath
+	})
+	return out, nil
+}
+
 // BuildManualUnit resolves an operator "Queue Next" request for either a whole album folder
 // (artistFolder + albumFolder) or a specific track (relativePath) into an indivisible PlannedUnit.
 func (s *Store) BuildManualUnit(stationSlug, artistFolder, albumFolder, trackRelativePath string) (*playlist.PlannedUnit, error) {

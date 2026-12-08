@@ -633,6 +633,18 @@ func (s *Server) handleStationSubroutes(w http.ResponseWriter, r *http.Request) 
 			"paths":          savedPaths,
 		})
 
+	case "files/browse":
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		listing, err := s.store.BrowseMediaDirectory(slug, r.URL.Query().Get("dir"), r.URL.Query().Get("q"))
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, listing)
+
 	case "files/mkdir":
 		if r.Method != http.MethodPost {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)

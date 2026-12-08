@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// Clean-room Vue 3 management SPA served 100% locally (zero external CDNs).
+// Clean-room Vue 3 Broadcast Studio SPA served 100% locally (zero external CDNs).
 
 import { createApp, reactive, computed, onMounted } from "/ui/vendor/vue.esm-browser.prod.js";
 
@@ -9,7 +9,7 @@ const App = {
       loading: true,
       unclaimed: false,
       authedUser: null,
-      activeTab: "stations",
+      activeTab: "music_files",
       selectedSlug: "",
       flashError: "",
       flashSuccess: "",
@@ -42,18 +42,39 @@ const App = {
         trackSearch: "",
         scheduleDraft: { recurrence_kind: "weekly", start_time_local: "19:00", end_time_local: "22:00", days_of_week_mask: 127 },
       },
-      libraryFilter: {
-        query: "",
-        artist: "",
-        targetFolder: "",
-        newFolderPath: "",
-        selectedTrackPaths: {},
-        assignPlaylistId: 0,
-        newPlaylistName: "",
+
+      // Dedicated Music Files Explorer state (AzuraCast-style Media > Music Files workflow)
+      explorer: {
+        currentDir: "",
+        search: "",
+        uploadMethod: "web", // "web" | "sftp"
+        isDragging: false,
+        uploading: false,
+        uploadPct: 0,
+        uploadLabel: "",
+        listing: {
+          current_dir: "",
+          all_folders: [],
+          total_files: 0,
+          total_bytes: 0,
+          folders: [],
+          files: [],
+        },
+        selected: {}, // "dir:<rel>" or "file:<rel>" -> boolean
+        showNewFolder: false,
+        newFolderName: "",
+        showPlaylistPopover: false,
+        batchPlaylistsChecked: {},
+        batchNewPlaylistName: "",
+        showMovePrompt: false,
+        moveTargetDir: "",
+        showRenamePrompt: false,
+        renameOldKey: "",
+        renameNewName: "",
         auditionPath: "",
         auditionTitle: "",
-        showSftpHelp: false,
       },
+
       tagEditor: {
         open: false,
         relative_path: "",
@@ -88,7 +109,6 @@ const App = {
         rss_url: "",
         publishForm: { recording_filename: "", title: "", description: "" },
       },
-      queueForm: { artist_folder: "", album_folder: "", track_relative_path: "" },
       mountForm: {
         mount_path: "/radio.mp3",
         display_name: "",
@@ -138,42 +158,24 @@ const App = {
       return Array.from(set).sort();
     });
 
-    const filteredAlbums = computed(() => {
-      const q = (state.libraryFilter.query || "").trim().toLowerCase();
-      const art = state.libraryFilter.artist;
-      const out = [];
-      for (const alb of state.catalog.albums || []) {
-        if (art && alb.artist_folder !== art) continue;
-        if (!q) {
-          out.push(alb);
-          continue;
-        }
-        const albMatch =
-          (alb.artist_folder || "").toLowerCase().includes(q) ||
-          (alb.album_folder || "").toLowerCase().includes(q) ||
-          (alb.artist || "").toLowerCase().includes(q) ||
-          (alb.album || "").toLowerCase().includes(q);
-        if (albMatch) {
-          out.push(alb);
-        } else {
-          const matchingTracks = (alb.tracks || []).filter(
-            (t) =>
-              (t.title || "").toLowerCase().includes(q) ||
-              (t.artist || "").toLowerCase().includes(q) ||
-              (t.composer || "").toLowerCase().includes(q) ||
-              (t.relative_path || "").toLowerCase().includes(q)
-          );
-          if (matchingTracks.length) {
-            out.push({ ...alb, tracks: matchingTracks });
-          }
-        }
-      }
-      return out;
-    });
-
-    const selectedTrackList = computed(() =>
-      Object.keys(state.libraryFilter.selectedTrackPaths).filter((k) => state.libraryFilter.selectedTrackPaths[k])
+    const breadcrumbs = computed(() =>
+      state.explorer.currentDir ? state.explorer.currentDir.split("/").filter(Boolean) : []
     );
+
+    const selectedKeys = computed(() =>
+      Object.keys(state.explorer.selected).filter((k) => state.explorer.selected[k])
+    );
+
+    const allVisibleSelected = computed(() => {
+      const fds = state.explorer.listing.folders || [];
+      const fls = state.explorer.listing.files || [];
+      const total = fds.length + fls.length;
+      if (total === 0) return false;
+      return (
+        fds.every((fd) => state.explorer.selected["dir:" + fd.relative_path]) &&
+        fls.every((fl) => state.explorer.selected["file:" + fl.relative_path])
+      );
+    });
 
     const pickerCandidateTracks = computed(() => {
       const q = (state.playlistForm.trackSearch || "").trim().toLowerCase();
@@ -256,6 +258,16 @@ const App = {
       }
     }
 
+    async function refreshExplorerListing(slug) {
+      const targetSlug = slug || state.selectedSlug;
+      if (!targetSlug) return;
+      const dirParam = encodeURIComponent(state.explorer.currentDir || "");
+      const qParam = encodeURIComponent((state.explorer.search || "").trim());
+      state.explorer.listing = await api(
+        `/api/v1/stations/${targetSlug}/files/browse?dir=${dirParam}&q=${qParam}`
+      );
+    }
+
     async function refreshStationDetails(slug) {
       if (!slug) return;
       const [cat, quar, djs, pod, recs] = await Promise.all([
@@ -274,6 +286,371 @@ const App = {
         state.podcastState.rss_url = pod.rss_url || "";
       }
       state.podcastState.recordings = recs || [];
+      await refreshExplorerListing(slug);
+    }
+
+    async function onSwitchStation() {
+      state.explorer.currentDir = "";
+      state.explorer.search = "";
+      state.explorer.selected = {};
+      await refreshStationDetails(state.selectedSlug);
+    }
+
+    async function navigateDir(relDir) {
+      state.explorer.currentDir = relDir || "";
+      state.explorer.search = "";
+      state.explorer.selected = {};
+      state.explorer.showPlaylistPopover = false;
+      await refreshExplorerListing();
+    }
+
+    async function navigateBreadcrumbIndex(idx) {
+      const target = breadcrumbs.value.slice(0, idx + 1).join("/");
+      await navigateDir(target);
+    }
+
+    async function navigateUp() {
+      const cur = state.explorer.currentDir;
+      if (!cur) return;
+      const last = cur.lastIndexOf("/");
+      await navigateDir(last >= 0 ? cur.slice(0, last) : "");
+    }
+
+    let searchTimer = null;
+    function onExplorerSearchInput() {
+      clearTimeout(searchTimer);
+      searchTimer = setTimeout(() => {
+        refreshExplorerListing();
+      }, 150);
+    }
+
+    function toggleSelectAllVisible(ev) {
+      const checked = !!ev.target.checked;
+      for (const fd of state.explorer.listing.folders || []) {
+        state.explorer.selected["dir:" + fd.relative_path] = checked;
+      }
+      for (const fl of state.explorer.listing.files || []) {
+        state.explorer.selected["file:" + fl.relative_path] = checked;
+      }
+    }
+
+    function playlistsForTrack(relPath) {
+      const st = currentStation.value;
+      if (!st || !st.playlists) return [];
+      const low = (relPath || "").toLowerCase();
+      const segs = (relPath || "").split("/");
+      const artistFolder = (segs[0] || "").toLowerCase();
+      const albumFolder = (segs.length > 2 ? segs[1] : "").toLowerCase();
+      const out = [];
+      for (const pl of st.playlists) {
+        let hit = false;
+        if ((pl.track_paths || []).some((tp) => tp.toLowerCase() === low)) {
+          hit = true;
+        }
+        if (!hit && (pl.scopes || []).length > 0) {
+          let inc = false;
+          let exc = false;
+          for (const sc of pl.scopes) {
+            const scA = (sc.artist_folder || "").toLowerCase();
+            const scB = (sc.album_folder || "").toLowerCase();
+            if ((!scA || scA === artistFolder) && (!scB || scB === albumFolder)) {
+              if (sc.is_exclude) exc = true;
+              else inc = true;
+            }
+          }
+          if (inc && !exc) hit = true;
+        }
+        if (hit) out.push(pl);
+      }
+      return out;
+    }
+
+    function playlistsForFolder(folderRel) {
+      const st = currentStation.value;
+      if (!st || !st.playlists) return [];
+      const segs = (folderRel || "").split("/");
+      const artistFolder = (segs[0] || "").toLowerCase();
+      const albumFolder = (segs[1] || "").toLowerCase();
+      const out = [];
+      for (const pl of st.playlists) {
+        for (const sc of pl.scopes || []) {
+          if (sc.is_exclude) continue;
+          const scA = (sc.artist_folder || "").toLowerCase();
+          const scB = (sc.album_folder || "").toLowerCase();
+          if (scA === artistFolder && (!scB || (albumFolder && scB === albumFolder))) {
+            out.push(pl);
+            break;
+          }
+        }
+      }
+      return out;
+    }
+
+    function formatBytes(bytes) {
+      const b = Number(bytes || 0);
+      if (b >= 1073741824) return `${(b / 1073741824).toFixed(2)} GB`;
+      if (b >= 1048576) return `${(b / 1048576).toFixed(1)} MB`;
+      if (b >= 1024) return `${Math.round(b / 1024)} KB`;
+      return `${b} B`;
+    }
+
+    async function uploadFileList(fileList) {
+      const st = currentStation.value;
+      if (!st || !fileList?.length) return;
+      const fd = new FormData();
+      const prefix = state.explorer.currentDir
+        ? state.explorer.currentDir.replace(/^\/+|\/+$/g, "") + "/"
+        : "";
+      for (const f of fileList) {
+        const rel = prefix + (f.webkitRelativePath || f.name);
+        fd.append("files", f, rel);
+        fd.append("paths", rel);
+      }
+      state.explorer.uploading = true;
+      state.explorer.uploadPct = 5;
+      state.explorer.uploadLabel = `Uploading ${fileList.length} file(s) into /${state.explorer.currentDir || ""}...`;
+
+      try {
+        const data = await new Promise((resolve, reject) => {
+          const xhr = new XMLHttpRequest();
+          xhr.open("POST", `/api/v1/stations/${st.slug}/files/upload`);
+          xhr.upload.onprogress = (ev) => {
+            if (ev.lengthComputable) {
+              state.explorer.uploadPct = Math.min(98, Math.round((ev.loaded / ev.total) * 100));
+            }
+          };
+          xhr.onload = () => {
+            let parsed = {};
+            try {
+              parsed = JSON.parse(xhr.responseText || "{}");
+            } catch (_) {}
+            if (xhr.status >= 200 && xhr.status < 300) resolve(parsed);
+            else reject(new Error(parsed.error || `HTTP ${xhr.status}`));
+          };
+          xhr.onerror = () => reject(new Error("Network error during upload"));
+          xhr.send(fd);
+        });
+        state.explorer.uploadPct = 100;
+        notifyOk(`Uploaded ${data.uploaded_count} file(s) into /${state.explorer.currentDir || ""}.`);
+        await refreshStationDetails(st.slug);
+      } catch (e) {
+        notifyErr(e.message);
+      } finally {
+        state.explorer.uploading = false;
+        state.explorer.uploadPct = 0;
+      }
+    }
+
+    async function uploadBrowserFiles(ev) {
+      await uploadFileList(ev.target.files);
+      ev.target.value = "";
+    }
+
+    async function handleDropFiles(ev) {
+      ev.preventDefault();
+      state.explorer.isDragging = false;
+      if (ev.dataTransfer?.files?.length) {
+        await uploadFileList(ev.dataTransfer.files);
+      }
+    }
+
+    async function createExplorerFolder() {
+      const st = currentStation.value;
+      const raw = (state.explorer.newFolderName || "").trim().replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+      if (!st || !raw) return;
+      const fullRel = state.explorer.currentDir ? `${state.explorer.currentDir}/${raw}` : raw;
+      try {
+        await api(`/api/v1/stations/${st.slug}/files/mkdir`, {
+          method: "POST",
+          body: JSON.stringify({ relative_path: fullRel }),
+        });
+        state.explorer.showNewFolder = false;
+        state.explorer.newFolderName = "";
+        notifyOk(`Created folder "/${fullRel}".`);
+        await refreshExplorerListing(st.slug);
+      } catch (e) {
+        notifyErr(e.message);
+      }
+    }
+
+    function toggleBatchPlaylistPopover() {
+      const st = currentStation.value;
+      state.explorer.showPlaylistPopover = !state.explorer.showPlaylistPopover;
+      if (state.explorer.showPlaylistPopover && st?.playlists) {
+        const checked = {};
+        for (const pl of st.playlists) checked[pl.id] = false;
+        state.explorer.batchPlaylistsChecked = checked;
+      }
+    }
+
+    async function applyBatchPlaylistAssignment() {
+      const st = currentStation.value;
+      const keys = selectedKeys.value;
+      if (!st || !keys.length) return;
+
+      const scopes = [];
+      const tracks = [];
+      for (const k of keys) {
+        if (k.startsWith("dir:")) {
+          const relDir = k.slice(4);
+          const parts = relDir.split("/");
+          scopes.push({
+            artist_folder: parts[0] || "",
+            album_folder: parts.slice(1).join("/"),
+            is_exclude: false,
+          });
+        } else if (k.startsWith("file:")) {
+          tracks.push(k.slice(5));
+        }
+      }
+
+      const targetIds = (st.playlists || [])
+        .filter((pl) => state.explorer.batchPlaylistsChecked[pl.id])
+        .map((pl) => pl.id);
+      const newName = (state.explorer.batchNewPlaylistName || "").trim();
+
+      if (!targetIds.length && !newName) {
+        notifyErr("Select at least one playlist or enter a new playlist name.");
+        return;
+      }
+
+      try {
+        if (newName) {
+          await api(`/api/v1/stations/${st.slug}/playlists`, {
+            method: "POST",
+            body: JSON.stringify({
+              name: newName,
+              is_enabled: true,
+              play_mode: st.dsp_preset === "classical" ? "album_shuffle" : "track_shuffle",
+              priority: 20,
+              weight: 10,
+              scopes,
+              track_paths: tracks,
+            }),
+          });
+        }
+        for (const pid of targetIds) {
+          await api(`/api/v1/stations/${st.slug}/playlists/add-items`, {
+            method: "POST",
+            body: JSON.stringify({
+              playlist_id: pid,
+              scopes,
+              track_paths: tracks,
+            }),
+          });
+        }
+        state.explorer.showPlaylistPopover = false;
+        state.explorer.batchNewPlaylistName = "";
+        state.explorer.selected = {};
+        notifyOk(`Assigned ${keys.length} item(s) to playlist(s).`);
+        await refreshAll();
+      } catch (e) {
+        notifyErr(e.message);
+      }
+    }
+
+    function openMoveSelected() {
+      state.explorer.moveTargetDir = state.explorer.currentDir;
+      state.explorer.showMovePrompt = true;
+    }
+
+    async function confirmMoveSelected() {
+      const st = currentStation.value;
+      const keys = selectedKeys.value;
+      if (!st || !keys.length) return;
+      const dest = (state.explorer.moveTargetDir || "").replace(/^\/+|\/+$/g, "");
+      try {
+        for (const k of keys) {
+          const oldRel = k.replace(/^(dir|file):/, "");
+          const base = oldRel.split("/").pop();
+          const newRel = dest ? `${dest}/${base}` : base;
+          if (newRel !== oldRel) {
+            await api(`/api/v1/stations/${st.slug}/files/rename`, {
+              method: "POST",
+              body: JSON.stringify({ old_path: oldRel, new_path: newRel }),
+            });
+          }
+        }
+        state.explorer.showMovePrompt = false;
+        state.explorer.selected = {};
+        notifyOk(`Moved ${keys.length} item(s) into "/${dest}".`);
+        await refreshAll();
+      } catch (e) {
+        notifyErr(e.message);
+      }
+    }
+
+    function openRenamePrompt(key, currentName) {
+      state.explorer.renameOldKey = key;
+      state.explorer.renameNewName = currentName;
+      state.explorer.showRenamePrompt = true;
+    }
+
+    async function confirmRenamePrompt() {
+      const st = currentStation.value;
+      const oldRel = state.explorer.renameOldKey.replace(/^(dir|file):/, "");
+      const cleanName = (state.explorer.renameNewName || "").trim().replace(/\//g, "");
+      if (!st || !oldRel || !cleanName) return;
+      const idx = oldRel.lastIndexOf("/");
+      const parent = idx >= 0 ? oldRel.slice(0, idx) : "";
+      const newRel = parent ? `${parent}/${cleanName}` : cleanName;
+      try {
+        await api(`/api/v1/stations/${st.slug}/files/rename`, {
+          method: "POST",
+          body: JSON.stringify({ old_path: oldRel, new_path: newRel }),
+        });
+        state.explorer.showRenamePrompt = false;
+        notifyOk(`Renamed to "${cleanName}".`);
+        await refreshAll();
+      } catch (e) {
+        notifyErr(e.message);
+      }
+    }
+
+    async function batchQueueSelected() {
+      const st = currentStation.value;
+      const keys = selectedKeys.value;
+      if (!st || !keys.length) return;
+      try {
+        for (const k of keys) {
+          if (k.startsWith("file:")) {
+            await api(`/api/v1/stations/${st.slug}/queue-next`, {
+              method: "POST",
+              body: JSON.stringify({ track_relative_path: k.slice(5) }),
+            });
+          } else if (k.startsWith("dir:")) {
+            const parts = k.slice(4).split("/");
+            await api(`/api/v1/stations/${st.slug}/queue-next`, {
+              method: "POST",
+              body: JSON.stringify({ artist_folder: parts[0] || "", album_folder: parts[1] || "" }),
+            });
+          }
+        }
+        state.explorer.selected = {};
+        notifyOk(`Queued ${keys.length} item(s) after active Broadcast Unit completes.`);
+      } catch (e) {
+        notifyErr(e.message);
+      }
+    }
+
+    async function batchDeleteSelected() {
+      const st = currentStation.value;
+      const keys = selectedKeys.value;
+      if (!st || !keys.length) return;
+      try {
+        for (const k of keys) {
+          const rel = k.replace(/^(dir|file):/, "");
+          await api(`/api/v1/stations/${st.slug}/files/delete`, {
+            method: "POST",
+            body: JSON.stringify({ relative_path: rel }),
+          });
+        }
+        state.explorer.selected = {};
+        notifyOk(`Deleted ${keys.length} item(s) from station storage.`);
+        await refreshAll();
+      } catch (e) {
+        notifyErr(e.message);
+      }
     }
 
     async function login() {
@@ -299,7 +676,8 @@ const App = {
         state.selectedSlug = st.slug;
         state.stationForm.slug = "";
         state.stationForm.name = "";
-        notifyOk(`Created station "${st.name}" with portless stream routing.`);
+        state.activeTab = "music_files";
+        notifyOk(`Created station "${st.name}" — upload your music files below via Web Browser or SFTP.`);
         await refreshAll();
       } catch (e) {
         notifyErr(e.message);
@@ -459,89 +837,6 @@ const App = {
       }
     }
 
-    function toggleSelectAlbum(alb) {
-      const allSelected = (alb.tracks || []).every((t) => state.libraryFilter.selectedTrackPaths[t.relative_path]);
-      for (const t of alb.tracks || []) {
-        state.libraryFilter.selectedTrackPaths[t.relative_path] = !allSelected;
-      }
-    }
-
-    async function addAlbumFolderToPlaylist(alb) {
-      const st = currentStation.value;
-      if (!st) return;
-      const pid = Number(state.libraryFilter.assignPlaylistId || st.playlists?.[0]?.id || 0);
-      if (!pid) {
-        notifyErr("Create or select a target playlist first.");
-        return;
-      }
-      try {
-        await api(`/api/v1/stations/${st.slug}/playlists/add-items`, {
-          method: "POST",
-          body: JSON.stringify({
-            playlist_id: pid,
-            scopes: [{ artist_folder: alb.artist_folder, album_folder: alb.album_folder }],
-          }),
-        });
-        notifyOk(`Added album folder "${alb.artist_folder}/${alb.album_folder}" to playlist.`);
-        await refreshAll();
-      } catch (e) {
-        notifyErr(e.message);
-      }
-    }
-
-    async function assignSelectedTracksToPlaylist() {
-      const st = currentStation.value;
-      if (!st || !selectedTrackList.value.length) return;
-      try {
-        if (state.libraryFilter.newPlaylistName.trim()) {
-          await api(`/api/v1/stations/${st.slug}/playlists`, {
-            method: "POST",
-            body: JSON.stringify({
-              name: state.libraryFilter.newPlaylistName.trim(),
-              is_enabled: true,
-              play_mode: "track_shuffle",
-              priority: 20,
-              weight: 10,
-              track_paths: selectedTrackList.value,
-            }),
-          });
-          state.libraryFilter.newPlaylistName = "";
-        } else {
-          const pid = Number(state.libraryFilter.assignPlaylistId || st.playlists?.[0]?.id || 0);
-          if (!pid) throw new Error("Choose an existing playlist or enter a new playlist name.");
-          await api(`/api/v1/stations/${st.slug}/playlists/add-items`, {
-            method: "POST",
-            body: JSON.stringify({
-              playlist_id: pid,
-              track_paths: selectedTrackList.value,
-            }),
-          });
-        }
-        state.libraryFilter.selectedTrackPaths = {};
-        notifyOk("Assigned selected tracks to playlist.");
-        await refreshAll();
-      } catch (e) {
-        notifyErr(e.message);
-      }
-    }
-
-    async function createLibraryFolder() {
-      const st = currentStation.value;
-      const rel = state.libraryFilter.newFolderPath.trim();
-      if (!st || !rel) return;
-      try {
-        await api(`/api/v1/stations/${st.slug}/files/mkdir`, {
-          method: "POST",
-          body: JSON.stringify({ relative_path: rel }),
-        });
-        state.libraryFilter.targetFolder = rel;
-        state.libraryFilter.newFolderPath = "";
-        notifyOk(`Created library folder "${rel}" (set as active upload destination).`);
-      } catch (e) {
-        notifyErr(e.message);
-      }
-    }
-
     function openTagEditor(t) {
       Object.assign(state.tagEditor, {
         open: true,
@@ -597,26 +892,8 @@ const App = {
     function auditionTrack(t) {
       const st = currentStation.value;
       if (!st) return;
-      state.libraryFilter.auditionTitle = `${t.artist || ""} — ${t.title}`;
-      state.libraryFilter.auditionPath = `/api/v1/stations/${st.slug}/files/stream?path=${encodeURIComponent(t.relative_path)}`;
-    }
-
-    async function queueNextUnit(artistFolder, albumFolder) {
-      const st = currentStation.value;
-      if (!st) return;
-      try {
-        await api(`/api/v1/stations/${st.slug}/queue-next`, {
-          method: "POST",
-          body: JSON.stringify({
-            artist_folder: artistFolder ?? state.queueForm.artist_folder,
-            album_folder: albumFolder ?? state.queueForm.album_folder,
-            track_relative_path: state.queueForm.track_relative_path,
-          }),
-        });
-        notifyOk("Queued after active Broadcast Unit completes.");
-      } catch (e) {
-        notifyErr(e.message);
-      }
+      state.explorer.auditionTitle = `${t.artist || ""} — ${t.title}`;
+      state.explorer.auditionPath = `/api/v1/stations/${st.slug}/files/stream?path=${encodeURIComponent(t.relative_path)}`;
     }
 
     async function skipAction(kind) {
@@ -630,38 +907,12 @@ const App = {
       }
     }
 
-    async function uploadBrowserFiles(ev) {
-      const st = currentStation.value;
-      if (!st || !ev.target.files?.length) return;
-      const fd = new FormData();
-      const prefix = state.libraryFilter.targetFolder
-        ? state.libraryFilter.targetFolder.replace(/^\/+|\/+$/g, "") + "/"
-        : "";
-      for (const f of ev.target.files) {
-        const rel = prefix + (f.webkitRelativePath || f.name);
-        fd.append("files", f, rel);
-        fd.append("paths", rel);
-      }
-      try {
-        const res = await fetch(`/api/v1/stations/${st.slug}/files/upload`, {
-          method: "POST",
-          body: fd,
-        });
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.error || "upload failed");
-        notifyOk(`Uploaded ${data.uploaded_count} file(s); background scan queued.`);
-        await refreshStationDetails(st.slug);
-      } catch (e) {
-        notifyErr(e.message);
-      }
-    }
-
     async function runLoudnessScan() {
       const st = currentStation.value;
       if (!st) return;
       try {
         const res = await api(`/api/v1/stations/${st.slug}/analyze`, { method: "POST", body: "{}" });
-        notifyOk(`BS.1770 scan complete: ${res.tracks_analyzed} tracks (${res.clipped_tracks} clipped, ${res.encrypted_drm} DRM).`);
+        notifyOk(`Rescan complete: ${res.tracks_analyzed} tracks (${res.clipped_tracks} clipped, ${res.encrypted_drm} DRM).`);
         await refreshStationDetails(st.slug);
       } catch (e) {
         notifyErr(e.message);
@@ -680,7 +931,7 @@ const App = {
           }),
         });
         state.sshKeyInput[u.email] = "";
-        notifyOk(`Updated SFTP file-operations permission for ${u.email} -> ${enabled ? "ENABLED" : "DISABLED"}.`);
+        notifyOk(`Updated SFTP upload permission for ${u.email} -> ${enabled ? "ENABLED" : "DISABLED"}.`);
         await refreshAll();
       } catch (e) {
         notifyErr(e.message);
@@ -712,7 +963,7 @@ const App = {
             dj_crossfade_ms: Number(st.dj_crossfade_ms),
           }),
         });
-        notifyOk("Updated open broadcast DSP & encoder-sharing settings.");
+        notifyOk("Updated broadcast DSP & encoder-sharing settings.");
       } catch (e) {
         notifyErr(e.message);
       }
@@ -742,7 +993,7 @@ const App = {
           method: "POST",
           body: JSON.stringify(state.luaForm),
         });
-        notifyOk(`Validated and saved Lua 5.4 slot [${state.luaForm.slot}].`);
+        notifyOk(`Validated and saved automation script slot [${state.luaForm.slot}].`);
         await refreshAll();
       } catch (e) {
         notifyErr(e.message);
@@ -920,7 +1171,7 @@ const App = {
             enable_autodj: true,
           }),
         });
-        notifyOk("Saved stream mount and encoder selection.");
+        notifyOk("Saved stream mount and psychoacoustic profile.");
         await refreshAll();
       } catch (e) {
         notifyErr(e.message);
@@ -964,12 +1215,33 @@ const App = {
       state,
       currentStation,
       libraryArtists,
-      filteredAlbums,
-      selectedTrackList,
+      breadcrumbs,
+      selectedKeys,
+      allVisibleSelected,
       pickerCandidateTracks,
       login,
       createStation,
+      onSwitchStation,
       refreshStationDetails,
+      navigateDir,
+      navigateBreadcrumbIndex,
+      navigateUp,
+      onExplorerSearchInput,
+      toggleSelectAllVisible,
+      playlistsForTrack,
+      playlistsForFolder,
+      formatBytes,
+      uploadBrowserFiles,
+      handleDropFiles,
+      createExplorerFolder,
+      toggleBatchPlaylistPopover,
+      applyBatchPlaylistAssignment,
+      openMoveSelected,
+      confirmMoveSelected,
+      openRenamePrompt,
+      confirmRenamePrompt,
+      batchQueueSelected,
+      batchDeleteSelected,
       resetPlaylistForm,
       editPlaylist,
       duplicatePlaylist,
@@ -981,17 +1253,11 @@ const App = {
       savePlaylist,
       togglePlaylistEnabled,
       deletePlaylistById,
-      toggleSelectAlbum,
-      addAlbumFolderToPlaylist,
-      assignSelectedTracksToPlaylist,
-      createLibraryFolder,
       openTagEditor,
       saveTrackMetadata,
       deleteLibraryPath,
       auditionTrack,
-      queueNextUnit,
       skipAction,
-      uploadBrowserFiles,
       runLoudnessScan,
       toggleUserSFTP,
       createUser,
@@ -1015,14 +1281,14 @@ const App = {
       <header class="topbar">
         <div class="brand">
           <span>Shostakovich</span>
-          <span class="badge ok">Broadcast Studio</span>
+          <span class="badge ok">Station Dashboard</span>
         </div>
         <div class="row" v-if="state.authedUser && state.stations.length">
-          <span class="muted">Active Station:</span>
-          <select style="width:auto;margin:0" v-model="state.selectedSlug" @change="refreshStationDetails(state.selectedSlug)">
+          <span class="muted">Manage Station:</span>
+          <select style="width:auto;margin:0" v-model="state.selectedSlug" @change="onSwitchStation">
             <option v-for="s in state.stations" :key="s.slug" :value="s.slug">{{ s.name }} ({{ s.slug }})</option>
           </select>
-          <a v-if="currentStation" class="btn" :href="'/public/' + currentStation.slug" target="_blank">Open Public Player</a>
+          <a v-if="currentStation" class="btn" :href="'/public/' + currentStation.slug" target="_blank">Public Radio Player</a>
         </div>
       </header>
 
@@ -1039,38 +1305,80 @@ const App = {
       </div>
 
       <div class="shell" v-if="state.authedUser">
+        <!-- Grouped Station Sidebar with Dedicated Media Section -->
         <nav class="nav">
-          <button :class="{active: state.activeTab==='stations'}" @click="state.activeTab='stations'">Stations & Streams</button>
-          <button :class="{active: state.activeTab==='media'}" @click="state.activeTab='media'">Media Library</button>
-          <button :class="{active: state.activeTab==='playlists'}" @click="state.activeTab='playlists'">Playlists & Scheduling</button>
-          <button :class="{active: state.activeTab==='dsp'}" @click="state.activeTab='dsp'">DSP, WebDJ & Lua</button>
-          <button :class="{active: state.activeTab==='podcasts'}" @click="state.activeTab='podcasts'">Podcasts & Recordings</button>
-          <button :class="{active: state.activeTab==='users'}" @click="state.activeTab='users'">Users & SFTP Toggle</button>
-          <button :class="{active: state.activeTab==='storage'}" @click="state.activeTab='storage'">Storage & Host Mounts</button>
-          <button :class="{active: state.activeTab==='metadata'}" @click="state.activeTab='metadata'">Metadata Services</button>
+          <div class="nav-group">
+            <div class="nav-group-title">Station</div>
+            <button :class="{active: state.activeTab==='stations'}" @click="state.activeTab='stations'">
+              <span>Station Overview</span>
+            </button>
+          </div>
+
+          <div class="nav-group">
+            <div class="nav-group-title">Media</div>
+            <button :class="{active: state.activeTab==='music_files'}" @click="state.activeTab='music_files'">
+              <span>Music Files</span>
+              <span class="badge" v-if="currentStation">{{ state.explorer.listing.total_files }}</span>
+            </button>
+            <button :class="{active: state.activeTab==='playlists'}" @click="state.activeTab='playlists'">
+              <span>Playlists</span>
+              <span class="badge" v-if="currentStation">{{ currentStation.playlists?.length || 0 }}</span>
+            </button>
+            <button :class="{active: state.activeTab==='sftp_upload'}" @click="state.activeTab='sftp_upload'">
+              <span>SFTP Upload</span>
+            </button>
+          </div>
+
+          <div class="nav-group">
+            <div class="nav-group-title">Broadcasting</div>
+            <button :class="{active: state.activeTab==='streams_dsp'}" @click="state.activeTab='streams_dsp'">
+              <span>Streams &amp; Audio DSP</span>
+            </button>
+            <button :class="{active: state.activeTab==='webdj'}" @click="state.activeTab='webdj'">
+              <span>Live DJ &amp; WebDJ</span>
+            </button>
+            <button :class="{active: state.activeTab==='podcasts'}" @click="state.activeTab='podcasts'">
+              <span>Podcasts</span>
+            </button>
+          </div>
+
+          <div class="nav-group">
+            <div class="nav-group-title">Administration</div>
+            <button :class="{active: state.activeTab==='storage'}" @click="state.activeTab='storage'">
+              <span>Storage &amp; Host Mounts</span>
+            </button>
+            <button :class="{active: state.activeTab==='users_meta'}" @click="state.activeTab='users_meta'">
+              <span>Users &amp; Metadata</span>
+            </button>
+          </div>
         </nav>
 
         <main class="main">
           <div v-if="state.flashError" class="alert error">{{ state.flashError }}</div>
           <div v-if="state.flashSuccess" class="alert success">{{ state.flashSuccess }}</div>
 
-          <!-- 1. STATIONS & PORTLESS STREAM URLS -->
+          <!-- 1. STATION OVERVIEW -->
           <section v-if="state.activeTab==='stations'">
             <div class="card" v-if="currentStation">
               <div class="between">
                 <div>
-                  <h2>{{ currentStation.name }} <span class="badge">{{ currentStation.dsp_preset }}</span></h2>
-                  <p class="muted">Portless plain-HTTP & HTTPS external stream URLs (no port numbers exposed):</p>
+                  <h2>{{ currentStation.name }} <span class="badge ok">ON AIR</span></h2>
+                  <p class="muted">Portless plain-HTTP &amp; HTTPS stream URLs:</p>
                 </div>
                 <div class="row">
                   <button class="btn" @click="skipAction('skip-track')">Skip Track</button>
-                  <button class="btn danger" @click="skipAction('skip-album')">Interrupt / Skip Whole Album</button>
+                  <button class="btn danger" @click="skipAction('skip-album')">Skip Whole Album</button>
                 </div>
               </div>
               <ul>
                 <li v-for="u in currentStation.stream_urls_http" :key="u"><code>{{ u }}</code> (HTTP :80 direct)</li>
                 <li v-for="u in currentStation.stream_urls_https" :key="u"><code>{{ u }}</code> (HTTPS :443)</li>
               </ul>
+              <div class="grid-3" style="margin-top:1rem">
+                <button class="btn primary" @click="state.activeTab='music_files'">Manage Music Files ({{ state.explorer.listing.total_files }}) &rarr;</button>
+                <button class="btn" @click="state.activeTab='playlists'">Manage Playlists ({{ currentStation.playlists?.length || 0 }}) &rarr;</button>
+                <button class="btn" @click="state.activeTab='sftp_upload'">SFTP Bulk Upload (Port {{ state.sftpInfo.port || 2022 }}) &rarr;</button>
+              </div>
             </div>
 
             <div class="card">
@@ -1082,7 +1390,7 @@ const App = {
               </div>
               <div class="grid-2">
                 <div>
-                  <label>Open Broadcast DSP Preset</label>
+                  <label>Broadcast DSP Preset</label>
                   <select v-model="state.stationForm.dsp_preset">
                     <option value="classical">Classical (Album-LUFS, Dynamic Range Preserved)</option>
                     <option value="general_radio">General Radio (Gated AGC + 4-Band M/S + Mono-Bass)</option>
@@ -1097,19 +1405,409 @@ const App = {
             </div>
           </section>
 
-          <!-- 2. PLAYLIST CREATION, CURATION & SCHEDULING -->
+          <!-- 2. DEDICATED MEDIA > MUSIC FILES PANEL -->
+          <section v-if="state.activeTab==='music_files' && currentStation">
+            <div class="card">
+              <div class="between">
+                <div>
+                  <div class="muted" style="font-size:0.76rem;text-transform:uppercase;letter-spacing:0.06em;font-weight:700">Media &rsaquo; Music Files</div>
+                  <h2 style="margin-bottom:0.2rem">Music Files &mdash; {{ currentStation.name }}</h2>
+                  <p class="muted" style="margin:0">
+                    Upload audio files directly through your web browser or via bulk SFTP, organize folders, edit metadata &amp; cues, and assign tracks or folders to playlists.
+                  </p>
+                </div>
+                <div class="row">
+                  <button class="btn" @click="runLoudnessScan">Rescan Media</button>
+                  <button class="btn" @click="state.activeTab='playlists'">Playlists ({{ currentStation.playlists?.length || 0 }}) &rarr;</button>
+                </div>
+              </div>
+
+              <!-- Storage Summary Bar -->
+              <div style="margin-top:0.9rem;padding:0.75rem 0.9rem;background:var(--bg);border:1px solid var(--border);border-radius:6px">
+                <div class="between">
+                  <strong>Station Media Library</strong>
+                  <span class="muted"><code>{{ state.explorer.listing.total_files }}</code> audio file(s) &bull; <code>{{ formatBytes(state.explorer.listing.total_bytes) }}</code> stored on disk</span>
+                </div>
+              </div>
+
+              <!-- Dual Upload Box: Web Browser Drag-and-Drop OR SFTP Bulk Upload -->
+              <div class="upload-box">
+                <div class="upload-tabs">
+                  <div class="row">
+                    <button class="btn" :class="{primary: state.explorer.uploadMethod==='web'}" @click="state.explorer.uploadMethod='web'">
+                      Upload via Web Browser
+                    </button>
+                    <button class="btn" :class="{primary: state.explorer.uploadMethod==='sftp'}" @click="state.explorer.uploadMethod='sftp'">
+                      Upload via SFTP (Bulk / Large Libraries)
+                    </button>
+                  </div>
+                  <span class="muted">Destination: <code>/{{ state.explorer.currentDir }}</code></span>
+                </div>
+
+                <div v-if="state.explorer.uploadMethod==='web'"
+                     class="dropzone"
+                     :class="{dragging: state.explorer.isDragging}"
+                     @dragover.prevent="state.explorer.isDragging = true"
+                     @dragleave="state.explorer.isDragging = false"
+                     @drop="handleDropFiles">
+                  <div style="font-weight:700;font-size:0.98rem;margin-bottom:0.3rem">
+                    Drag &amp; drop audio files here to upload into <code>/{{ state.explorer.currentDir }}</code>
+                  </div>
+                  <div class="muted" style="margin-bottom:0.85rem">
+                    Supports FLAC, WAV, AIFF, MP3, Ogg Vorbis, Opus, and M4A/AAC. Tags and ITU-R BS.1770-4 loudness are indexed automatically.
+                  </div>
+                  <div class="row" style="justify-content:center">
+                    <label class="btn primary" style="margin:0">
+                      Select Files...
+                      <input type="file" multiple accept="audio/*,.flac,.wav,.aiff,.aif,.mp3,.ogg,.opus,.m4a,.aac" style="display:none" @change="uploadBrowserFiles">
+                    </label>
+                    <label class="btn" style="margin:0">
+                      Select Album Folder...
+                      <input type="file" multiple webkitdirectory directory style="display:none" @change="uploadBrowserFiles">
+                    </label>
+                  </div>
+
+                  <div v-if="state.explorer.uploading" style="max-width:420px;margin:0.9rem auto 0;text-align:left">
+                    <div class="between muted" style="font-size:0.8rem;margin-bottom:0.25rem">
+                      <span>{{ state.explorer.uploadLabel }}</span>
+                      <span>{{ state.explorer.uploadPct }}%</span>
+                    </div>
+                    <div class="progress-track">
+                      <div class="progress-bar" :style="{width: state.explorer.uploadPct + '%'}"></div>
+                    </div>
+                  </div>
+
+                  <div class="muted" style="margin-top:0.85rem;font-size:0.82rem">
+                    Uploading gigabytes of lossless multi-disc albums?
+                    <a href="#" @click.prevent="state.explorer.uploadMethod='sftp'">Switch to SFTP Bulk Upload (Port {{ state.sftpInfo.port || 2022 }})</a>
+                  </div>
+                </div>
+
+                <div v-else style="padding:1rem;background:var(--bg)">
+                  <div class="between" style="margin-bottom:0.75rem">
+                    <div>
+                      <strong>Bulk Upload via SFTP (FileZilla, WinSCP, Cyberduck, or CLI)</strong>
+                      <div class="muted">Drop entire folder trees over SFTP using your Studio email &amp; password. Completed transfers index into Music Files automatically.</div>
+                    </div>
+                    <button class="btn primary" @click="state.activeTab='sftp_upload'">Manage SFTP Access &rarr;</button>
+                  </div>
+                  <div class="grid-3">
+                    <div style="padding:0.65rem;border:1px solid var(--border);border-radius:6px;background:var(--panel)">
+                      <div class="muted" style="font-size:0.76rem">Host &amp; Port</div>
+                      <code>{{ locationHostname() }} : {{ state.sftpInfo.port || 2022 }}</code>
+                    </div>
+                    <div style="padding:0.65rem;border:1px solid var(--border);border-radius:6px;background:var(--panel)">
+                      <div class="muted" style="font-size:0.76rem">Remote Station Path</div>
+                      <code>/{{ currentStation.slug }}/{{ state.explorer.currentDir ? state.explorer.currentDir + '/' : '' }}</code>
+                    </div>
+                    <div style="padding:0.65rem;border:1px solid var(--border);border-radius:6px;background:var(--panel)">
+                      <div class="muted" style="font-size:0.76rem">CLI Quickconnect</div>
+                      <code>sftp -P {{ state.sftpInfo.port || 2022 }} {{ locationHostname() }}:/{{ currentStation.slug }}/</code>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- File Manager Table Card -->
+            <div class="card">
+              <!-- Breadcrumbs + Search + New Folder -->
+              <div class="between" style="padding-bottom:0.8rem;border-bottom:1px solid var(--border);margin-bottom:0.8rem">
+                <div class="row">
+                  <span class="muted">Directory:</span>
+                  <button class="btn" :class="{primary: !state.explorer.currentDir && !state.explorer.search}" @click="navigateDir('')">Home</button>
+                  <template v-for="(seg, idx) in breadcrumbs" :key="idx">
+                    <span class="muted">/</span>
+                    <button class="btn" :class="{primary: idx === breadcrumbs.length - 1 && !state.explorer.search}" @click="navigateBreadcrumbIndex(idx)">
+                      {{ seg }}
+                    </button>
+                  </template>
+                  <button class="btn" v-if="state.explorer.currentDir" @click="navigateUp">&uarr; Up</button>
+                </div>
+
+                <div class="row">
+                  <input type="text" style="width:220px;margin:0" v-model="state.explorer.search" @input="onExplorerSearchInput" placeholder="Search all files &amp; folders...">
+                  <button class="btn" v-if="state.explorer.search" @click="state.explorer.search='';refreshExplorerListing()">Clear</button>
+                  <button class="btn" @click="state.explorer.showNewFolder = !state.explorer.showNewFolder">+ New Folder</button>
+                </div>
+              </div>
+
+              <!-- New Folder Inline Bar -->
+              <div v-if="state.explorer.showNewFolder" class="alert" style="margin-bottom:0.8rem">
+                <div class="between">
+                  <div class="row" style="flex:1">
+                    <strong>New Folder in <code>/{{ state.explorer.currentDir }}</code>:</strong>
+                    <input type="text" style="margin:0;max-width:280px" v-model="state.explorer.newFolderName" @keyup.enter="createExplorerFolder" placeholder="e.g. Verdi or Otello">
+                  </div>
+                  <div class="row">
+                    <button class="btn primary" @click="createExplorerFolder">Create Folder</button>
+                    <button class="btn" @click="state.explorer.showNewFolder=false">Cancel</button>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Batch Action Toolbar -->
+              <div class="between" style="padding:0.65rem 0.85rem;background:var(--bg);border:1px solid var(--border);border-radius:6px;margin-bottom:0.8rem">
+                <div class="row">
+                  <strong v-if="selectedKeys.length">{{ selectedKeys.length }} item(s) selected</strong>
+                  <span class="muted" v-else>Select files or folders below for batch actions</span>
+                  <a href="#" v-if="selectedKeys.length" @click.prevent="state.explorer.selected={};state.explorer.showPlaylistPopover=false">Clear</a>
+                </div>
+                <div class="row">
+                  <button class="btn" :class="{primary: selectedKeys.length > 0}" :disabled="!selectedKeys.length" @click="toggleBatchPlaylistPopover">
+                    Set Playlists &#9662;
+                  </button>
+                  <button class="btn" :disabled="!selectedKeys.length" @click="openMoveSelected">Move...</button>
+                  <button class="btn" :disabled="!selectedKeys.length" @click="batchQueueSelected">Queue Next</button>
+                  <button class="btn danger" :disabled="!selectedKeys.length" @click="batchDeleteSelected">Delete</button>
+                </div>
+              </div>
+
+              <!-- Batch Set Playlists Drawer -->
+              <div v-if="state.explorer.showPlaylistPopover && selectedKeys.length" class="alert" style="margin-bottom:0.8rem">
+                <div class="between" style="margin-bottom:0.6rem">
+                  <strong>Assign {{ selectedKeys.length }} Selected Item(s) to Playlists</strong>
+                  <button class="btn" @click="state.explorer.showPlaylistPopover=false">Close</button>
+                </div>
+                <div class="grid-3" style="margin-bottom:0.75rem">
+                  <label v-for="pl in currentStation.playlists" :key="pl.id" style="display:flex;align-items:center;gap:0.5rem;padding:0.5rem;border:1px solid var(--border);border-radius:6px;background:var(--bg);color:var(--text);margin:0;cursor:pointer">
+                    <input type="checkbox" v-model="state.explorer.batchPlaylistsChecked[pl.id]">
+                    <span><strong>{{ pl.name }}</strong></span>
+                  </label>
+                </div>
+                <div class="between">
+                  <input type="text" style="margin:0;max-width:300px" v-model="state.explorer.batchNewPlaylistName" placeholder="Or create &amp; assign to new playlist name...">
+                  <button class="btn primary" @click="applyBatchPlaylistAssignment">Save Playlist Assignments</button>
+                </div>
+              </div>
+
+              <!-- Batch Move Prompt -->
+              <div v-if="state.explorer.showMovePrompt" class="alert" style="margin-bottom:0.8rem">
+                <div class="between">
+                  <div class="row">
+                    <strong>Move {{ selectedKeys.length }} item(s) to:</strong>
+                    <select style="width:auto;margin:0" v-model="state.explorer.moveTargetDir">
+                      <option value="">/ (Home Root)</option>
+                      <option v-for="fd in state.explorer.listing.all_folders" :key="fd" :value="fd">/{{ fd }}</option>
+                    </select>
+                  </div>
+                  <div class="row">
+                    <button class="btn primary" @click="confirmMoveSelected">Move Here</button>
+                    <button class="btn" @click="state.explorer.showMovePrompt=false">Cancel</button>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Rename Prompt -->
+              <div v-if="state.explorer.showRenamePrompt" class="alert" style="margin-bottom:0.8rem">
+                <div class="between">
+                  <div class="row" style="flex:1">
+                    <strong>Rename to:</strong>
+                    <input type="text" style="margin:0;max-width:300px" v-model="state.explorer.renameNewName" @keyup.enter="confirmRenamePrompt">
+                  </div>
+                  <div class="row">
+                    <button class="btn primary" @click="confirmRenamePrompt">Rename</button>
+                    <button class="btn" @click="state.explorer.showRenamePrompt=false">Cancel</button>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Inline Audio Preview Player -->
+              <div v-if="state.explorer.auditionPath" class="alert success" style="margin-bottom:0.8rem">
+                <div class="between">
+                  <span>&#9654; <strong>Auditioning:</strong> {{ state.explorer.auditionTitle }}</span>
+                  <button class="btn" @click="state.explorer.auditionPath=''">Stop Preview</button>
+                </div>
+                <audio controls autoplay style="width:100%;margin-top:0.5rem" :src="state.explorer.auditionPath"></audio>
+              </div>
+
+              <!-- Unified Folders + Audio Tracks Explorer Table -->
+              <table>
+                <thead>
+                  <tr>
+                    <th style="width:32px"><input type="checkbox" :checked="allVisibleSelected" @change="toggleSelectAllVisible"></th>
+                    <th>Name / Title</th>
+                    <th>Artist &amp; Album</th>
+                    <th>Size / Loudness</th>
+                    <th>Playlists</th>
+                    <th style="text-align:right">Actions</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <!-- Folder Rows -->
+                  <tr v-for="fd in state.explorer.listing.folders" :key="'dir:' + fd.relative_path">
+                    <td><input type="checkbox" v-model="state.explorer.selected['dir:' + fd.relative_path]"></td>
+                    <td>
+                      <a href="#" @click.prevent="navigateDir(fd.relative_path)" style="font-weight:700">
+                        <span class="badge" style="margin-right:0.4rem">DIR</span>{{ fd.name }}/
+                      </a>
+                    </td>
+                    <td class="muted">
+                      Folder &bull; <span v-if="fd.subfolder_count">{{ fd.subfolder_count }} subfolder(s), </span>{{ fd.track_count }} track(s)
+                    </td>
+                    <td class="muted">&mdash;</td>
+                    <td>
+                      <span class="badge ok" v-for="pl in playlistsForFolder(fd.relative_path)" :key="pl.id" style="margin-right:0.25rem">{{ pl.name }}</span>
+                      <span class="muted" v-if="!playlistsForFolder(fd.relative_path).length">Folder</span>
+                    </td>
+                    <td style="text-align:right">
+                      <div class="row" style="justify-content:flex-end">
+                        <button class="btn" style="padding:0.2rem 0.55rem;font-size:0.78rem" @click="navigateDir(fd.relative_path)">Open</button>
+                        <button class="btn" style="padding:0.2rem 0.55rem;font-size:0.78rem" @click="openRenamePrompt('dir:' + fd.relative_path, fd.name)">Rename</button>
+                        <button class="btn danger" style="padding:0.2rem 0.55rem;font-size:0.78rem" @click="deleteLibraryPath(fd.relative_path)">Delete</button>
+                      </div>
+                    </td>
+                  </tr>
+
+                  <!-- Audio File Rows -->
+                  <tr v-for="t in state.explorer.listing.files" :key="'file:' + t.relative_path">
+                    <td><input type="checkbox" v-model="state.explorer.selected['file:' + t.relative_path]"></td>
+                    <td>
+                      <div class="row" style="align-items:flex-start;flex-wrap:nowrap">
+                        <button class="btn" style="padding:0.15rem 0.45rem;font-size:0.76rem" @click="auditionTrack(t)">&#9654;</button>
+                        <div>
+                          <div>
+                            <strong>{{ t.title }}</strong>
+                            <span class="badge ok" v-if="t.cue_in_frames_48k || t.cue_out_frames_48k" style="margin-left:0.35rem">cued</span>
+                            <span class="badge danger" v-if="t.is_encrypted" style="margin-left:0.35rem">encrypted</span>
+                            <span class="badge warn" v-if="t.is_clipped" style="margin-left:0.35rem">clipped ({{ t.clipped_play_count }}/2)</span>
+                          </div>
+                          <div class="muted" style="font-size:0.78rem"><code>{{ state.explorer.search ? t.relative_path : t.file_name }}</code></div>
+                        </div>
+                      </div>
+                    </td>
+                    <td>
+                      <div>{{ t.artist || '—' }}</div>
+                      <div class="muted" style="font-size:0.78rem">{{ t.album || '—' }} &bull; <code>Disc {{ t.disc_number }}.{{ String(t.track_number).padStart(2, '0') }}</code></div>
+                    </td>
+                    <td>
+                      <div><code>{{ formatBytes(t.size_bytes) }}</code></div>
+                      <div class="muted" style="font-size:0.78rem" v-if="t.track_lufs != null"><code>{{ t.track_lufs.toFixed(1) }} LUFS</code></div>
+                    </td>
+                    <td>
+                      <template v-if="playlistsForTrack(t.relative_path).length">
+                        <span class="badge ok" v-for="pl in playlistsForTrack(t.relative_path)" :key="pl.id" style="margin-right:0.25rem">{{ pl.name }}</span>
+                      </template>
+                      <span class="badge warn" v-else>Unassigned</span>
+                    </td>
+                    <td style="text-align:right">
+                      <div class="row" style="justify-content:flex-end">
+                        <button class="btn" style="padding:0.2rem 0.55rem;font-size:0.78rem" @click="openTagEditor(t)">Edit</button>
+                        <button class="btn" style="padding:0.2rem 0.55rem;font-size:0.78rem" @click="openCueEditor(t)">Cues</button>
+                        <button class="btn" style="padding:0.2rem 0.55rem;font-size:0.78rem" @click="openRenamePrompt('file:' + t.relative_path, t.file_name)">Rename</button>
+                        <button class="btn danger" style="padding:0.2rem 0.55rem;font-size:0.78rem" @click="deleteLibraryPath(t.relative_path)">Delete</button>
+                      </div>
+                    </td>
+                  </tr>
+
+                  <tr v-if="!state.explorer.listing.folders.length && !state.explorer.listing.files.length">
+                    <td colspan="6" class="muted" style="text-align:center;padding:2rem 1rem">
+                      This folder is empty. Drag &amp; drop audio files into the upload area above, click <strong>Select Files...</strong>, or upload via <strong>SFTP</strong>.
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+
+            <!-- Quarantined Media Notice (if any) -->
+            <div class="card" v-if="state.quarantined.length">
+              <h3>Quarantined / Unplayable Media ({{ state.quarantined.length }})</h3>
+              <table>
+                <thead><tr><th>Path</th><th>Status</th><th>True Peak</th><th>Clipped Airings</th></tr></thead>
+                <tbody>
+                  <tr v-for="m in state.quarantined" :key="m.relative_path">
+                    <td><code>{{ m.relative_path }}</code></td>
+                    <td>
+                      <span class="badge danger" v-if="m.is_encrypted">DRM encrypted — skipped</span>
+                      <span class="badge warn" v-else-if="m.clipped_play_count >= 2">quarantined (2/2 plays)</span>
+                      <span class="badge warn" v-else>clipped warning</span>
+                    </td>
+                    <td>{{ m.true_peak_dbfs?.toFixed(1) }} dBTP</td>
+                    <td>{{ m.clipped_play_count }} / 2</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+
+            <!-- On-Demand Metadata Modal (Never blocks the file table unless opened) -->
+            <div class="modal-backdrop" v-if="state.tagEditor.open" @click.self="state.tagEditor.open=false">
+              <div class="modal-card">
+                <div class="between" style="margin-bottom:0.8rem">
+                  <div>
+                    <h3 style="margin:0">Edit Track Metadata</h3>
+                    <div class="muted"><code>{{ state.tagEditor.relative_path }}</code></div>
+                  </div>
+                  <button class="btn" @click="state.tagEditor.open=false">Close</button>
+                </div>
+                <div class="grid-2">
+                  <div><label>Title</label><input type="text" v-model="state.tagEditor.title"></div>
+                  <div><label>Artist / Performer</label><input type="text" v-model="state.tagEditor.artist"></div>
+                  <div><label>Composer</label><input type="text" v-model="state.tagEditor.composer"></div>
+                  <div><label>Album / Work</label><input type="text" v-model="state.tagEditor.album"></div>
+                  <div><label>Disc Number</label><input type="number" v-model="state.tagEditor.disc_number"></div>
+                  <div><label>Track Number</label><input type="number" v-model="state.tagEditor.track_number"></div>
+                </div>
+                <div class="row" style="justify-content:flex-end">
+                  <button class="btn" @click="state.tagEditor.open=false">Cancel</button>
+                  <button class="btn primary" @click="saveTrackMetadata">Save Metadata</button>
+                </div>
+              </div>
+            </div>
+
+            <!-- On-Demand Waveform & Sample-Accurate 48 kHz Cue Modal -->
+            <div class="modal-backdrop" v-if="state.cueEditor.open" @click.self="state.cueEditor.open=false">
+              <div class="modal-card">
+                <div class="between" style="margin-bottom:0.8rem">
+                  <div>
+                    <h3 style="margin:0">Waveform &amp; Sample-Accurate Cue Points</h3>
+                    <div class="muted">{{ state.cueEditor.title }} &bull; <code>{{ state.cueEditor.relative_path }}</code></div>
+                  </div>
+                  <button class="btn" @click="state.cueEditor.open=false">Close</button>
+                </div>
+                <div v-if="state.cueEditor.waveform" style="margin-bottom:0.8rem">
+                  <svg viewBox="0 0 320 70" style="width:100%;height:96px;background:#0a0d12;border:1px solid var(--border);border-radius:6px">
+                    <rect v-for="(pk, idx) in state.cueEditor.waveform.peaks" :key="idx"
+                          :x="idx * (320 / state.cueEditor.waveform.peaks.length)"
+                          :y="35 - pk * 32"
+                          :width="Math.max(1.2, 320 / state.cueEditor.waveform.peaks.length - 0.5)"
+                          :height="Math.max(1, pk * 64)"
+                          fill="#d9a441" />
+                  </svg>
+                  <div class="between muted" style="margin-top:0.35rem">
+                    <span>Duration: {{ state.cueEditor.waveform.duration_seconds.toFixed(2) }}s ({{ state.cueEditor.waveform.duration_frames_48k }} frames @ 48 kHz)</span>
+                    <button class="btn" @click="applySuggestedSilenceTrim">Auto-Trim Silence (-54 dBFS)</button>
+                  </div>
+                </div>
+                <div class="grid-3">
+                  <div><label>Cue In (seconds)</label><input type="number" step="0.01" v-model="state.cueEditor.cue_in_sec"></div>
+                  <div><label>Cue Out (seconds)</label><input type="number" step="0.01" v-model="state.cueEditor.cue_out_sec"></div>
+                  <div><label>Track Crossfade (ms; bypassed inside Albums)</label><input type="number" v-model="state.cueEditor.crossfade_ms"></div>
+                </div>
+                <div class="row" style="justify-content:flex-end">
+                  <button class="btn" @click="state.cueEditor.open=false">Cancel</button>
+                  <button class="btn primary" @click="saveTrackCues">Save Cue Points</button>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <!-- 3. DEDICATED MEDIA > PLAYLISTS PANEL -->
           <section v-if="state.activeTab==='playlists' && currentStation">
             <div class="card">
               <div class="between">
                 <div>
-                  <h2>Playlists on {{ currentStation.name }}</h2>
-                  <p class="muted">Started albums always play to completion before switching to a newly scheduled playlist.</p>
+                  <div class="muted" style="font-size:0.76rem;text-transform:uppercase;letter-spacing:0.06em;font-weight:700">Media &rsaquo; Playlists</div>
+                  <h2 style="margin-bottom:0.2rem">Playlists &mdash; {{ currentStation.name }}</h2>
+                  <p class="muted" style="margin:0">Random modes enforce deck cycling &amp; anti-repeat cooldowns. Started albums always play to completion before switching schedules.</p>
                 </div>
-                <button class="btn primary" @click="resetPlaylistForm">+ New Playlist</button>
+                <div class="row">
+                  <button class="btn" @click="state.activeTab='music_files'">&larr; Assign from Music Files</button>
+                  <button class="btn primary" @click="resetPlaylistForm">+ New Playlist</button>
+                </div>
               </div>
-              <table>
+              <table style="margin-top:0.8rem">
                 <thead>
-                  <tr><th>Status</th><th>Playlist</th><th>Mode</th><th>Contents</th><th>Priority / Weight</th><th>Actions</th></tr>
+                  <tr><th>Status</th><th>Playlist</th><th>Mode</th><th>Assigned Media</th><th>Priority / Weight</th><th>Actions</th></tr>
                 </thead>
                 <tbody>
                   <tr v-for="p in currentStation.playlists" :key="p.id">
@@ -1124,15 +1822,15 @@ const App = {
                       <span v-else>Sequential Tracks</span>
                     </td>
                     <td class="muted">
-                      <span v-if="p.scopes?.length">{{ p.scopes.length }} folder rule(s)</span>
+                      <span v-if="p.scopes?.length">{{ p.scopes.length }} folder(s)</span>
                       <span v-if="p.scopes?.length && p.track_paths?.length"> + </span>
-                      <span v-if="p.track_paths?.length">{{ p.track_paths.length }} curated track(s)</span>
-                      <span v-if="!p.scopes?.length && !p.track_paths?.length">All Library</span>
+                      <span v-if="p.track_paths?.length">{{ p.track_paths.length }} track(s)</span>
+                      <span v-if="!p.scopes?.length && !p.track_paths?.length">Whole Station Library</span>
                     </td>
                     <td>Tier {{ p.priority }} (w={{ p.weight }})</td>
                     <td>
                       <div class="row">
-                        <button class="btn" @click="editPlaylist(p)">Edit &amp; Curate</button>
+                        <button class="btn" @click="editPlaylist(p)">Edit</button>
                         <button class="btn" @click="togglePlaylistEnabled(p)">{{ p.is_enabled !== false ? 'Disable' : 'Enable' }}</button>
                         <button class="btn" @click="duplicatePlaylist(p)">Duplicate</button>
                         <button class="btn danger" @click="deletePlaylistById(p)">Delete</button>
@@ -1145,7 +1843,7 @@ const App = {
 
             <div class="card">
               <div class="between">
-                <h3>{{ state.playlistForm.id ? 'Edit &amp; Curate Playlist: ' + state.playlistForm.name : 'Create New Playlist' }}</h3>
+                <h3>{{ state.playlistForm.id ? 'Edit Playlist: ' + state.playlistForm.name : 'Create New Playlist' }}</h3>
                 <button class="btn" v-if="state.playlistForm.id" @click="resetPlaylistForm">Cancel Edit</button>
               </div>
               <div class="grid-3">
@@ -1156,7 +1854,7 @@ const App = {
                     <option value="album_shuffle">Random Albums (Whole Albums, Gapless Sequential Tracks)</option>
                     <option value="track_shuffle">Random Tracks (Individual Tracks)</option>
                     <option value="album_sequential">Sequential Albums</option>
-                    <option value="track_sequential">Sequential Tracks (Curated Concert Order)</option>
+                    <option value="track_sequential">Sequential Tracks (Curated Order)</option>
                   </select>
                 </div>
                 <div><label>Inter-Album Breathing Pause (ms)</label><input type="number" v-model="state.playlistForm.inter_album_pause_ms"></div>
@@ -1168,17 +1866,17 @@ const App = {
               </div>
 
               <div style="border-top:1px solid var(--border);padding-top:0.9rem;margin-top:0.4rem">
-                <h4>1. Dynamic Folder Rules (Optional — Leave Empty + No Curated Tracks for Whole Library)</h4>
+                <h4>1. Dynamic Folders (Auto-includes future uploads into matching folders)</h4>
                 <div class="grid-3">
                   <div>
-                    <label>Artist Folder</label>
+                    <label>Artist / Top Folder</label>
                     <input type="text" list="lib-artists-dl" v-model="state.playlistForm.scopeDraft.artist_folder" placeholder="e.g. Verdi">
                     <datalist id="lib-artists-dl"><option v-for="a in libraryArtists" :key="a" :value="a"></option></datalist>
                   </div>
-                  <div><label>Album Folder (optional)</label><input type="text" v-model="state.playlistForm.scopeDraft.album_folder" placeholder="e.g. Aida (blank = all albums)"></div>
+                  <div><label>Album Subfolder (optional)</label><input type="text" v-model="state.playlistForm.scopeDraft.album_folder" placeholder="e.g. Aida (blank = all albums)"></div>
                   <div class="row" style="padding-top:1.25rem">
                     <label style="margin:0"><input type="checkbox" v-model="state.playlistForm.scopeDraft.is_exclude"> Exclude</label>
-                    <button class="btn" @click="addScopeDraft">+ Add Folder Rule</button>
+                    <button class="btn" @click="addScopeDraft">+ Add Folder</button>
                   </div>
                 </div>
                 <div class="row" v-if="state.playlistForm.scopes.length" style="margin-bottom:0.8rem">
@@ -1190,8 +1888,8 @@ const App = {
               </div>
 
               <div style="border-top:1px solid var(--border);padding-top:0.9rem;margin-top:0.4rem">
-                <h4>2. Curated Tracks from Media Library ({{ state.playlistForm.track_paths.length }} selected)</h4>
-                <input type="text" v-model="state.playlistForm.trackSearch" placeholder="Search library tracks to add (artist, album, title)...">
+                <h4>2. Individual Assigned Tracks ({{ state.playlistForm.track_paths.length }} selected)</h4>
+                <input type="text" v-model="state.playlistForm.trackSearch" placeholder="Search Music Files to add individual tracks...">
                 <div v-if="state.playlistForm.trackSearch && pickerCandidateTracks.length" style="max-height:170px;overflow-y:auto;border:1px solid var(--border);border-radius:6px;padding:0.5rem;margin-bottom:0.8rem">
                   <div class="between" v-for="t in pickerCandidateTracks" :key="t.relative_path" style="padding:0.25rem 0;border-bottom:1px solid var(--border)">
                     <span><strong>{{ t.title }}</strong> <span class="muted">({{ t.album_label }})</span></span>
@@ -1235,7 +1933,7 @@ const App = {
                   <button v-for="(dName, bit) in ['Sun','Mon','Tue','Wed','Thu','Fri','Sat']" :key="dName" class="btn"
                           :class="(state.playlistForm.scheduleDraft.days_of_week_mask & (1 << bit)) ? 'primary' : ''"
                           @click="toggleScheduleDayBit(bit)">{{ dName }}</button>
-                  <button class="btn" @click="addScheduleDraft">+ Add Schedule Window</button>
+                  <button class="btn" @click="addScheduleDraft">+ Add Window</button>
                 </div>
                 <div class="row" v-if="state.playlistForm.schedules.length" style="margin-bottom:0.8rem">
                   <span class="badge ok" v-for="(sr, idx) in state.playlistForm.schedules" :key="idx">
@@ -1249,212 +1947,68 @@ const App = {
             </div>
           </section>
 
-          <!-- 3. MEDIA LIBRARY BROWSER, TAG/CUE EDITORS & PLAYLIST ASSIGNMENT -->
-          <section v-if="state.activeTab==='media' && currentStation">
+          <!-- 4. DEDICATED MEDIA > SFTP UPLOAD PANEL -->
+          <section v-if="state.activeTab==='sftp_upload'">
             <div class="card">
               <div class="between">
                 <div>
-                  <h2>Media Library ({{ state.catalog.albums.length }} albums)</h2>
-                  <p class="muted">Browse, search, audition, edit tags &amp; sample-accurate cues, upload files/folders, and assign music directly to playlists.</p>
+                  <div class="muted" style="font-size:0.76rem;text-transform:uppercase;letter-spacing:0.06em;font-weight:700">Media &rsaquo; SFTP Upload</div>
+                  <h2 style="margin-bottom:0.2rem">SFTP Connection Info &amp; Account Access</h2>
+                  <p class="muted" style="margin:0">
+                    Bulk-upload large libraries using FileZilla, WinSCP, Cyberduck, or OpenSSH <code>sftp</code>. Shostakovich uses your existing Studio login once SFTP is enabled below.
+                  </p>
                 </div>
-                <div class="row">
-                  <button class="btn" @click="state.libraryFilter.showSftpHelp = !state.libraryFilter.showSftpHelp">
-                    {{ state.libraryFilter.showSftpHelp ? 'Hide Bulk SFTP Info' : 'Bulk SFTP Connection Info' }}
-                  </button>
-                  <button class="btn primary" @click="runLoudnessScan">Run BS.1770 Loudness Scan</button>
+                <button class="btn" @click="state.activeTab='music_files'">&larr; Back to Music Files</button>
+              </div>
+
+              <div class="grid-3" style="margin-top:0.9rem">
+                <div style="padding:0.75rem;border:1px solid var(--border);border-radius:6px;background:var(--bg)">
+                  <div class="muted" style="font-size:0.78rem">Server Host</div>
+                  <code>{{ locationHostname() }}</code>
+                </div>
+                <div style="padding:0.75rem;border:1px solid var(--border);border-radius:6px;background:var(--bg)">
+                  <div class="muted" style="font-size:0.78rem">SFTP Port</div>
+                  <code>{{ state.sftpInfo.port || 2022 }}</code>
+                </div>
+                <div style="padding:0.75rem;border:1px solid var(--border);border-radius:6px;background:var(--bg)">
+                  <div class="muted" style="font-size:0.78rem">Remote Station Directory</div>
+                  <code>/{{ currentStation ? currentStation.slug : 'station' }}/</code>
                 </div>
               </div>
 
-              <div v-if="state.libraryFilter.showSftpHelp" style="margin:0.8rem 0;padding:0.9rem;border:1px solid var(--border);border-radius:6px">
-                <p class="muted" style="margin-top:0">
-                  Connect with your normal Shostakovich login once <strong>Allow file operations via SFTP</strong> is enabled under <em>Users &amp; SFTP Toggle</em>:
-                </p>
-                <pre class="cmd">sftp -P {{ state.sftpInfo.port || 2022 }} your-email@{{ locationHostname() }}:/{{ currentStation.slug }}/</pre>
-              </div>
-
-              <div class="grid-3" style="margin-top:0.8rem">
-                <div><label>Search Library</label><input type="text" v-model="state.libraryFilter.query" placeholder="Filter by artist, composer, album, or track..."></div>
-                <div>
-                  <label>Filter by Artist Folder</label>
-                  <select v-model="state.libraryFilter.artist">
-                    <option value="">All Artists ({{ libraryArtists.length }})</option>
-                    <option v-for="a in libraryArtists" :key="a" :value="a">{{ a }}</option>
-                  </select>
-                </div>
-                <div>
-                  <label>Create Folder (Artist/Album)</label>
-                  <div class="row">
-                    <input type="text" style="margin:0;flex:1" v-model="state.libraryFilter.newFolderPath" placeholder="Verdi/Otello">
-                    <button class="btn" @click="createLibraryFolder">+ New Folder</button>
-                  </div>
-                </div>
-              </div>
-
-              <div class="row" style="margin-top:0.4rem">
-                <label class="btn">
-                  Upload Audio Files
-                  <input type="file" multiple accept="audio/*,.flac,.wav,.mp3,.ogg,.opus,.m4a,.aac,.wv,.aiff" style="display:none" @change="uploadBrowserFiles">
-                </label>
-                <label class="btn">
-                  Upload Album Folder
-                  <input type="file" multiple webkitdirectory style="display:none" @change="uploadBrowserFiles">
-                </label>
-                <span class="muted" v-if="state.libraryFilter.targetFolder">Upload destination: <code>{{ state.libraryFilter.targetFolder }}/</code></span>
-                <select style="width:auto;margin:0;margin-left:auto" v-model="state.libraryFilter.assignPlaylistId">
-                  <option :value="0">Target Playlist...</option>
-                  <option v-for="p in currentStation.playlists" :key="p.id" :value="p.id">{{ p.name }}</option>
-                </select>
-              </div>
-
-              <div v-if="selectedTrackList.length" class="alert" style="margin-top:0.9rem;margin-bottom:0">
-                <div class="between">
-                  <strong>{{ selectedTrackList.length }} track(s) selected</strong>
-                  <div class="row">
-                    <input type="text" style="width:210px;margin:0" v-model="state.libraryFilter.newPlaylistName" placeholder="Or new playlist name...">
-                    <button class="btn primary" @click="assignSelectedTracksToPlaylist">Add Selected to Playlist</button>
-                    <button class="btn" @click="state.libraryFilter.selectedTrackPaths={}">Clear</button>
-                  </div>
-                </div>
-              </div>
-
-              <div v-if="state.libraryFilter.auditionPath" style="margin-top:0.9rem;padding:0.7rem;border:1px solid var(--border);border-radius:6px">
-                <div class="between">
-                  <span><strong>Auditioning:</strong> {{ state.libraryFilter.auditionTitle }}</span>
-                  <button class="btn" @click="state.libraryFilter.auditionPath=''">Close Preview</button>
-                </div>
-                <audio controls autoplay style="width:100%;margin-top:0.5rem" :src="state.libraryFilter.auditionPath"></audio>
-              </div>
+              <pre class="cmd" style="margin-top:0.9rem">sftp -P {{ state.sftpInfo.port || 2022 }} your-email@{{ locationHostname() }}:/{{ currentStation ? currentStation.slug : 'station' }}/</pre>
             </div>
 
-            <div class="card" v-if="state.tagEditor.open">
-              <div class="between">
-                <h3>Edit Track Metadata &amp; Disc/Track Ordering: <code>{{ state.tagEditor.relative_path }}</code></h3>
-                <button class="btn" @click="state.tagEditor.open=false">Close</button>
-              </div>
-              <div class="grid-3">
-                <div><label>Title</label><input type="text" v-model="state.tagEditor.title"></div>
-                <div><label>Artist / Performer</label><input type="text" v-model="state.tagEditor.artist"></div>
-                <div><label>Composer</label><input type="text" v-model="state.tagEditor.composer"></div>
-              </div>
-              <div class="grid-3">
-                <div><label>Album / Work</label><input type="text" v-model="state.tagEditor.album"></div>
-                <div><label>Disc Number</label><input type="number" v-model="state.tagEditor.disc_number"></div>
-                <div><label>Track Number</label><input type="number" v-model="state.tagEditor.track_number"></div>
-              </div>
-              <button class="btn primary" @click="saveTrackMetadata">Save Metadata</button>
-            </div>
-
-            <div class="card" v-if="state.quarantined.length">
-              <h3>Flagged & Quarantined Media (DRM / >=2x Clipped Review List)</h3>
+            <div class="card">
+              <h3>Authorized SFTP Users</h3>
               <table>
-                <thead><tr><th>Path</th><th>Status</th><th>True Peak</th><th>Clipped Airings</th></tr></thead>
+                <thead><tr><th>User</th><th>Role</th><th>SFTP Access</th><th>Optional SSH Public Key</th></tr></thead>
                 <tbody>
-                  <tr v-for="m in state.quarantined" :key="m.relative_path">
-                    <td><code>{{ m.relative_path }}</code></td>
+                  <tr v-for="u in state.users" :key="u.id">
+                    <td><strong>{{ u.display_name }}</strong><br><span class="muted">{{ u.email }}</span></td>
+                    <td><span class="badge">{{ u.is_platform_admin ? 'Platform Admin' : 'Station User' }}</span></td>
                     <td>
-                      <span class="badge danger" v-if="m.is_encrypted">encrypted, cannot play</span>
-                      <span class="badge warn" v-else-if="m.clipped_play_count >= 2">quarantined (2/2 plays)</span>
-                      <span class="badge warn" v-else>clipped warning</span>
+                      <span class="badge" :class="u.can_use_sftp ? 'ok' : ''">{{ u.can_use_sftp ? 'ENABLED' : 'OFF' }}</span>
+                      <button class="btn" style="margin-left:0.5rem" @click="toggleUserSFTP(u, !u.can_use_sftp)">
+                        {{ u.can_use_sftp ? 'Disable SFTP' : 'Enable SFTP' }}
+                      </button>
                     </td>
-                    <td>{{ m.true_peak_dbfs?.toFixed(1) }} dBTP</td>
-                    <td>{{ m.clipped_play_count }} / 2</td>
+                    <td>
+                      <div class="row">
+                        <input type="text" style="margin:0;max-width:240px" v-model="state.sshKeyInput[u.email]" placeholder="ssh-ed25519 AAAAC3...">
+                        <button class="btn" @click="toggleUserSFTP(u, u.can_use_sftp)">Add Key ({{ u.ssh_key_count }})</button>
+                      </div>
+                    </td>
                   </tr>
                 </tbody>
               </table>
             </div>
-
-            <div class="card" v-if="state.cueEditor.open">
-              <div class="between">
-                <h3>Visual Waveform &amp; Sample-Accurate Cue Editor: {{ state.cueEditor.title }}</h3>
-                <button class="btn" @click="state.cueEditor.open=false">Close</button>
-              </div>
-              <div v-if="state.cueEditor.waveform" style="margin:0.8rem 0">
-                <svg viewBox="0 0 320 70" style="width:100%;height:96px;background:#0a0d12;border:1px solid var(--border);border-radius:6px">
-                  <rect v-for="(pk, idx) in state.cueEditor.waveform.peaks" :key="idx"
-                        :x="idx * (320 / state.cueEditor.waveform.peaks.length)"
-                        :y="35 - pk * 32"
-                        :width="Math.max(1.2, 320 / state.cueEditor.waveform.peaks.length - 0.5)"
-                        :height="Math.max(1, pk * 64)"
-                        fill="#d9a441" />
-                </svg>
-                <div class="between muted" style="margin-top:0.35rem">
-                  <span>Duration: {{ state.cueEditor.waveform.duration_seconds.toFixed(2) }}s ({{ state.cueEditor.waveform.duration_frames_48k }} frames @ 48 kHz)</span>
-                  <button class="btn" @click="applySuggestedSilenceTrim">Auto-Trim Leading/Trailing Silence (-54 dBFS)</button>
-                </div>
-              </div>
-              <div class="grid-3">
-                <div><label>Cue In (seconds)</label><input type="number" step="0.01" v-model="state.cueEditor.cue_in_sec"></div>
-                <div><label>Cue Out (seconds)</label><input type="number" step="0.01" v-model="state.cueEditor.cue_out_sec"></div>
-                <div><label>Track-Mode Crossfade (ms, ignored inside Albums)</label><input type="number" v-model="state.cueEditor.crossfade_ms"></div>
-              </div>
-              <button class="btn primary" @click="saveTrackCues">Save Sample-Accurate Cues</button>
-            </div>
-
-            <div class="card">
-              <div v-for="alb in filteredAlbums" :key="alb.album_key" style="margin-bottom:1.1rem;padding-bottom:0.85rem;border-bottom:1px solid var(--border)">
-                <div class="between">
-                  <div>
-                    <strong>{{ alb.artist_folder || '(Root)' }}</strong> &rarr; <strong>{{ alb.album_folder }}</strong>
-                    <span class="badge" v-if="alb.album_lufs != null">Album {{ alb.album_lufs.toFixed(1) }} LUFS</span>
-                  </div>
-                  <div class="row">
-                    <button class="btn" @click="toggleSelectAlbum(alb)">Select Tracks</button>
-                    <button class="btn" @click="addAlbumFolderToPlaylist(alb)">+ Add Album to Playlist</button>
-                    <button class="btn" @click="queueNextUnit(alb.artist_folder, alb.album_folder)">Queue Album Next</button>
-                  </div>
-                </div>
-                <table style="margin-top:0.45rem">
-                  <tbody>
-                    <tr v-for="t in alb.tracks" :key="t.media_id">
-                      <td style="width:28px"><input type="checkbox" v-model="state.libraryFilter.selectedTrackPaths[t.relative_path]"></td>
-                      <td style="width:60px"><code>{{ t.disc_number }}.{{ String(t.track_number).padStart(2,'0') }}</code></td>
-                      <td>
-                        <strong>{{ t.title }}</strong>
-                        <span class="muted" v-if="t.artist"> &mdash; {{ t.artist }}</span>
-                        <span class="badge danger" v-if="t.is_encrypted">encrypted</span>
-                        <span class="badge warn" v-if="t.is_clipped">clipped ({{ t.clipped_play_count }}/2)</span>
-                        <span class="badge ok" v-if="t.cue_in_frames_48k || t.cue_out_frames_48k">cued</span>
-                      </td>
-                      <td style="text-align:right">
-                        <div class="row" style="justify-content:flex-end">
-                          <button class="btn" style="padding:0.15rem 0.5rem;font-size:0.76rem" @click="auditionTrack(t)">&#9654; Preview</button>
-                          <button class="btn" style="padding:0.15rem 0.5rem;font-size:0.76rem" @click="openTagEditor(t)">Tags</button>
-                          <button class="btn" style="padding:0.15rem 0.5rem;font-size:0.76rem" @click="openCueEditor(t)">Waveform / Cues</button>
-                          <button class="btn danger" style="padding:0.15rem 0.5rem;font-size:0.76rem" @click="deleteLibraryPath(t.relative_path)">Delete</button>
-                        </div>
-                      </td>
-                    </tr>
-                  </tbody>
-                </table>
-              </div>
-              <p class="muted" v-if="!filteredAlbums.length">No library items match your filter — upload audio files or folders above.</p>
-            </div>
           </section>
 
-          <!-- 4. BROADCAST DSP, LIVE DJ & AUTOMATION HOOKS -->
-          <section v-if="state.activeTab==='dsp' && currentStation">
+          <!-- 5. STREAMS & AUDIO DSP -->
+          <section v-if="state.activeTab==='streams_dsp' && currentStation">
             <div class="card">
-              <h2>Broadcast Audio Processor</h2>
-              <div class="grid-2">
-                <div>
-                  <label>Station DSP Chain</label>
-                  <select v-model="currentStation.dsp_preset">
-                    <option value="classical">Classical (Static Album-LUFS + 1.33 ms Look-Ahead Brickwall Limiter)</option>
-                    <option value="general_radio">General Radio (Phase Rotator + Mono-Bass + Gated AGC + 4-Band M/S)</option>
-                    <option value="talk_podcast">Talk / Podcast (Voice Gate + Presence Compressor)</option>
-                  </select>
-                </div>
-                <div><label>Live DJ Equal-Power Crossfade (ms)</label><input type="number" v-model="currentStation.dj_crossfade_ms"></div>
-              </div>
-              <div class="row" style="margin-bottom:0.9rem">
-                <label><input type="checkbox" v-model="currentStation.share_encoders"> Share encoders between streams with identical codec & bitrate</label>
-                <label><input type="checkbox" v-model="currentStation.record_live_dj"> Record Live DJ broadcasts to MP3</label>
-              </div>
-              <button class="btn primary" @click="saveDSP(currentStation)">Apply Broadcast DSP Settings</button>
-            </div>
-
-            <div class="card">
-              <h3>Stream Mounts &amp; MP3 Psychoacoustic Profile</h3>
+              <h2>Stream Mounts &amp; MP3 Psychoacoustic Profile</h2>
               <p class="muted">
                 For MP3 streams, choose between <strong>Classical &amp; Acoustic Reference</strong> (tonality-adaptive masking &amp; short-block transient control for piano, vocals, and orchestra)
                 and <strong>General Music / Fast</strong> (low-CPU encoder for pop, rock, and talk).
@@ -1514,9 +2068,32 @@ const App = {
             </div>
 
             <div class="card">
+              <h3>Broadcast Audio Processor (48 kHz)</h3>
+              <div class="grid-2">
+                <div>
+                  <label>Station DSP Chain</label>
+                  <select v-model="currentStation.dsp_preset">
+                    <option value="classical">Classical (Static Album-LUFS + 1.33 ms Look-Ahead Brickwall Limiter)</option>
+                    <option value="general_radio">General Radio (Phase Rotator + Mono-Bass + Gated AGC + 4-Band M/S)</option>
+                    <option value="talk_podcast">Talk / Podcast (Voice Gate + Presence Compressor)</option>
+                  </select>
+                </div>
+                <div><label>Live DJ Equal-Power Crossfade (ms)</label><input type="number" v-model="currentStation.dj_crossfade_ms"></div>
+              </div>
+              <div class="row" style="margin-bottom:0.9rem">
+                <label><input type="checkbox" v-model="currentStation.share_encoders"> Share encoders between streams with identical format, profile &amp; bitrate</label>
+                <label><input type="checkbox" v-model="currentStation.record_live_dj"> Record Live DJ broadcasts to MP3</label>
+              </div>
+              <button class="btn primary" @click="saveDSP(currentStation)">Apply Broadcast DSP Settings</button>
+            </div>
+          </section>
+
+          <!-- 6. LIVE DJ, WEBDJ & AUTOMATION HOOKS -->
+          <section v-if="state.activeTab==='webdj' && currentStation">
+            <div class="card">
               <div class="between">
                 <div>
-                  <h3>In-Browser Studio WebDJ (48 kHz Stereo WebSocket Direct to Station DSP)</h3>
+                  <h2>In-Browser Studio WebDJ (48 kHz Stereo WebSocket Direct to Station DSP)</h2>
                   <p class="muted">Broadcast live from your browser microphone with equal-power crossfade takeover and optional MP3 recording.</p>
                 </div>
                 <span class="badge ok" v-if="state.webdj.live">ON AIR &bull; Peak {{ state.webdj.peakLevel }}%</span>
@@ -1560,13 +2137,13 @@ const App = {
                   <label><input type="checkbox" v-model="state.luaForm.is_enabled"> Enable Hook Slot</label>
                 </div>
               </div>
-              <label>Lua 5.4 Script (16 MiB cap, 250k instruction budget, os/io/package stripped)</label>
+              <label>Automation Script (16 MiB cap, 250k instruction budget, os/io/package disabled)</label>
               <textarea v-model="state.luaForm.script_source" placeholder="shostakovich.on_metadata(function(t) return t end)"></textarea>
-              <button class="btn primary" @click="saveLua">Validate in Staging VM & Save</button>
+              <button class="btn primary" @click="saveLua">Validate in Staging VM &amp; Save</button>
             </div>
           </section>
 
-          <!-- 4b. PODCASTS & RECORDED BROADCASTS RSS 2.0 -->
+          <!-- 7. PODCASTS & RECORDED BROADCASTS RSS 2.0 -->
           <section v-if="state.activeTab==='podcasts' && currentStation">
             <div class="card">
               <div class="between">
@@ -1615,53 +2192,7 @@ const App = {
             </div>
           </section>
 
-          <!-- 5. USERS & PER-USER SFTP FILE-OPERATIONS TOGGLE -->
-          <section v-if="state.activeTab==='users'">
-            <div class="card">
-              <h2>User Accounts & Per-User SFTP Toggle</h2>
-              <p class="muted">
-                No separate SFTP accounts required: toggle <strong>Allow file operations via SFTP</strong> per user to grant or revoke
-                bulk SFTP access using their normal Shostakovich login (password or optional SSH public key).
-              </p>
-              <table>
-                <thead><tr><th>User</th><th>Role</th><th>SFTP File Operations Toggle</th><th>Attach Optional SSH Public Key</th></tr></thead>
-                <tbody>
-                  <tr v-for="u in state.users" :key="u.id">
-                    <td><strong>{{ u.display_name }}</strong><br><span class="muted">{{ u.email }}</span></td>
-                    <td><span class="badge">{{ u.is_platform_admin ? 'Platform Admin' : 'Station User' }}</span></td>
-                    <td>
-                      <span class="badge" :class="u.can_use_sftp ? 'ok' : ''">{{ u.can_use_sftp ? 'SFTP ENABLED' : 'SFTP OFF' }}</span>
-                      <button class="btn" style="margin-left:0.5rem" @click="toggleUserSFTP(u, !u.can_use_sftp)">
-                        {{ u.can_use_sftp ? 'Disable SFTP' : 'Enable SFTP' }}
-                      </button>
-                    </td>
-                    <td>
-                      <div class="row">
-                        <input type="text" style="margin:0;max-width:240px" v-model="state.sshKeyInput[u.email]" placeholder="ssh-ed25519 AAAAC3...">
-                        <button class="btn" @click="toggleUserSFTP(u, u.can_use_sftp)">Add Key ({{ u.ssh_key_count }})</button>
-                      </div>
-                    </td>
-                  </tr>
-                </tbody>
-              </table>
-            </div>
-
-            <div class="card">
-              <h3>Add User Account</h3>
-              <div class="grid-3">
-                <div><label>Email</label><input type="email" v-model="state.userForm.email"></div>
-                <div><label>Display Name</label><input type="text" v-model="state.userForm.display_name"></div>
-                <div><label>Password (min 10 chars)</label><input type="password" v-model="state.userForm.password"></div>
-              </div>
-              <div class="row" style="margin-bottom:0.8rem">
-                <label><input type="checkbox" v-model="state.userForm.is_platform_admin"> Platform Administrator</label>
-                <label><input type="checkbox" v-model="state.userForm.can_use_sftp"> Allow file operations via SFTP</label>
-              </div>
-              <button class="btn primary" @click="createUser">Create User</button>
-            </div>
-          </section>
-
-          <!-- 6. STORAGE LOCATIONS & FREEBSD ZFS/UFS / LINUX HOST COMMANDS -->
+          <!-- 8. STORAGE LOCATIONS & HOST COMMANDS -->
           <section v-if="state.activeTab==='storage'">
             <div class="card">
               <div class="between">
@@ -1684,7 +2215,7 @@ const App = {
             </div>
 
             <div class="card">
-              <h3>Guided Off-Jail / Off-Chroot Host Preparation (FreeBSD ZFS/UFS & Init-Neutral Linux)</h3>
+              <h3>Guided Off-Jail / Off-Chroot Host Preparation (FreeBSD ZFS/UFS &amp; Init-Neutral Linux)</h3>
               <div class="grid-3">
                 <div>
                   <label>Host Platform</label>
@@ -1714,10 +2245,24 @@ const App = {
             </div>
           </section>
 
-          <!-- 7. OPT-IN ONLINE METADATA SERVICES (ALL OFF BY DEFAULT) -->
-          <section v-if="state.activeTab==='metadata'">
+          <!-- 9. USERS & OPT-IN METADATA SERVICES -->
+          <section v-if="state.activeTab==='users_meta'">
             <div class="card">
-              <h2>Online Metadata & Artwork Services (All Disabled by Default)</h2>
+              <h2>Add User Account</h2>
+              <div class="grid-3">
+                <div><label>Email</label><input type="email" v-model="state.userForm.email"></div>
+                <div><label>Display Name</label><input type="text" v-model="state.userForm.display_name"></div>
+                <div><label>Password (min 10 chars)</label><input type="password" v-model="state.userForm.password"></div>
+              </div>
+              <div class="row" style="margin-bottom:0.8rem">
+                <label><input type="checkbox" v-model="state.userForm.is_platform_admin"> Platform Administrator</label>
+                <label><input type="checkbox" v-model="state.userForm.can_use_sftp"> Allow file operations via SFTP</label>
+              </div>
+              <button class="btn primary" @click="createUser">Create User</button>
+            </div>
+
+            <div class="card">
+              <h3>Online Metadata &amp; Artwork Services (All Disabled by Default)</h3>
               <p class="muted">Embedded audio tags and album folder images are always checked locally first without network traffic.</p>
               <div v-for="svc in state.metadataServices" :key="svc.service_key" style="padding:0.9rem 0;border-bottom:1px solid var(--border)">
                 <div class="between">

@@ -303,6 +303,20 @@ func TestEndToEndSetupDisarmLoginAndStationCreation(t *testing.T) {
 	doAuthedPost("/api/v1/stations/leningrad/files/mkdir", map[string]any{
 		"relative_path": "Shostakovich/Quartets",
 	}, http.StatusCreated)
+	bReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/stations/leningrad/files/browse?dir=Shostakovich", nil)
+	for _, c := range cookies {
+		bReq.AddCookie(c)
+	}
+	bResp, err := http.DefaultClient.Do(bReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var listing state.MediaDirectoryListing
+	_ = json.NewDecoder(bResp.Body).Decode(&listing)
+	bResp.Body.Close()
+	if bResp.StatusCode != http.StatusOK || len(listing.Folders) != 1 || listing.Folders[0].Name != "Quartets" {
+		t.Fatalf("expected files/browse to return empty created folder Quartets, status=%d listing=%+v", bResp.StatusCode, listing)
+	}
 	doAuthedPost("/api/v1/stations/leningrad/media-metadata", map[string]any{
 		"relative_path": "Queen/Innuendo/01 - Innuendo.flac",
 		"title":         "Innuendo (Remastered)",
