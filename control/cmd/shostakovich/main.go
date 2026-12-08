@@ -1,15 +1,20 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 // Command shostakovich provides full CLI parity with the Web UI for first-owner
-// setup, station creation, off-jail/off-chroot storage preparation, opt-in
-// metadata services, and emergency account recovery.
+// setup, station creation, Storage -> Artist -> Album Folder hierarchy scanning,
+// Broadcast-Unit playlist & schedule management, unit-aware queue controls,
+// off-jail/off-chroot storage preparation, and opt-in metadata services.
 package main
 
 import (
 	"flag"
 	"fmt"
 	"os"
+	"path/filepath"
+	"strings"
 
+	"github.com/anne-skydancer/shostakovich/control/internal/playlist"
+	"github.com/anne-skydancer/shostakovich/control/internal/runner"
 	"github.com/anne-skydancer/shostakovich/control/internal/state"
 	"github.com/anne-skydancer/shostakovich/control/internal/storage"
 	"github.com/anne-skydancer/shostakovich/control/internal/web"
@@ -52,6 +57,15 @@ func main() {
 
 	case "station":
 		runStationSubcommand(os.Args[2:])
+
+	case "library":
+		runLibrarySubcommand(os.Args[2:])
+
+	case "playlist":
+		runPlaylistSubcommand(os.Args[2:])
+
+	case "queue":
+		runQueueSubcommand(os.Args[2:])
 
 	case "metadata":
 		fs := flag.NewFlagSet("metadata", flag.ExitOnError)
@@ -99,6 +113,7 @@ func runStationSubcommand(args []string) {
 		slug := fs.String("slug", "", "URL-safe station slug (e.g. classical)")
 		name := fs.String("name", "", "Station display name")
 		genre := fs.String("genre", "Classical", "Station genre")
+		timezone := fs.String("timezone", "UTC", "Station IANA timezone (e.g. Europe/Rome, America/New_York)")
 		preset := fs.String("preset", "classical", "DSP preset (classical, general_radio, talk_podcast)")
 		enableHLS := fs.Bool("hls", false, "Enable independent AAC-LC MPEG-TS HLS output")
 		_ = fs.Parse(args[1:])
@@ -114,6 +129,7 @@ func runStationSubcommand(args []string) {
 			Slug:      *slug,
 			Name:      *name,
 			Genre:     *genre,
+			Timezone:  *timezone,
 			DSPPreset: *preset,
 			EnableHLS: *enableHLS,
 		})
@@ -125,12 +141,9 @@ func runStationSubcommand(args []string) {
 		}
 
 		host := store.PublicHost()
-		fmt.Printf("Created station %q (%s) — media folder: %s\n", st.Name, st.Slug, st.MediaDir)
+		fmt.Printf("Created station %q (%s, tz=%s) — media folder: %s\n", st.Name, st.Slug, st.Timezone, st.MediaDir)
 		for _, m := range st.Mounts {
-			clean := m.MountPath
-			if len(clean) > 0 && clean[0] == '/' {
-				clean = clean[1:]
-			}
+			clean := strings.TrimPrefix(m.MountPath, "/")
 			fmt.Printf("  Stream URL (HTTP):  http://%s/%s/stream/%s\n", host, st.Slug, clean)
 			fmt.Printf("  Stream URL (HTTPS): https://%s/%s/stream/%s\n", host, st.Slug, clean)
 		}
@@ -149,14 +162,248 @@ func runStationSubcommand(args []string) {
 		}
 		host := store.PublicHost()
 		for _, st := range store.ListStations() {
-			fmt.Printf("%s (%s) — preset=%s mounts=%d http://%s/%s/stream/radio.mp3\n",
-				st.Slug, st.Name, st.DSPPreset, len(st.Mounts), host, st.Slug)
+			fmt.Printf("%s (%s) — tz=%s preset=%s playlists=%d http://%s/%s/stream/radio.mp3\n",
+				st.Slug, st.Name, st.Timezone, st.DSPPreset, len(st.Playlists), host, st.Slug)
 		}
 
 	default:
 		fmt.Println("Usage: shostakovich station <create|list> [flags]")
 		os.Exit(1)
 	}
+}
+
+func runLibrarySubcommand(args []string) {
+	if len(args) == 0 || args[0] != "scan" {
+		fmt.Println("Usage: shostakovich library scan --station <slug> [--data-dir /var/db/shostakovich]")
+		os.Exit(1)
+	}
+	fs := flag.NewFlagSet("library scan", flag.ExitOnError)
+	dataDir := fs.String("data-dir", "/var/db/shostakovich", "Data directory")
+	slug := fs.String("station", "", "Station slug")
+	_ = fs.Parse(args[1:])
+
+	store, err := state.Open(*dataDir, "localhost")
+	if err != nil {
+		fatal(err)
+	}
+	cat, err := store.ScanStationCatalog(*slug)
+	if err != nil {
+		fatal(err)
+	}
+	fmt.Printf("Storage -> Artist -> Album Folder hierarchy (%d album folders):\n", len(cat.Albums))
+	for _, alb := range cat.Albums {
+		fmt.Printf("  [%s] %s -> %s (%d tracks)\n", alb.StorageName, alb.ArtistFolder, alb.AlbumFolder, len(alb.Tracks))
+		for _, trk := range alb.Tracks {
+			flagStr := ""
+			if trk.IsEncrypted {
+				flagStr = " [ENCRYPTED - CANNOT PLAY]"
+			}
+			fmt.Printf("      %d.%02d %s%s\n", trk.DiscNumber, trk.TrackNumber, trk.Title, flagStr)
+		}
+	}
+}
+
+func runPlaylistSubcommand(args []string) {
+	if len(args) == 0 {
+		fmt.Println("Usage: shostakovich playlist <list|create> [flags]")
+		os.Exit(1)
+	}
+	switch args[0] {
+	case "list":
+		fs := flag.NewFlagSet("playlist list", flag.ExitOnError)
+		dataDir := fs.String("data-dir", "/var/db/shostakovich", "Data directory")
+		slug := fs.String("station", "", "Station slug")
+		_ = fs.Parse(args[1:])
+
+		store, err := state.Open(*dataDir, "localhost")
+		if err != nil {
+			fatal(err)
+		}
+		st, err := store.GetStation(*slug)
+		if err != nil {
+			fatal(err)
+		}
+		for _, pl := range st.Playlists {
+			fmt.Printf("#%d %-26s mode=%-16s prio=%-3d weight=%-3d pause=%dms schedules=%d\n",
+				pl.ID, pl.Name, pl.PlayMode, pl.Priority, pl.Weight, pl.InterAlbumPauseMs, len(pl.Schedules))
+		}
+
+	case "create":
+		fs := flag.NewFlagSet("playlist create", flag.ExitOnError)
+		dataDir := fs.String("data-dir", "/var/db/shostakovich", "Data directory")
+		runtimeDir := fs.String("runtime-dir", "/var/run/shostakovich", "Runtime directory")
+		slug := fs.String("station", "", "Station slug")
+		name := fs.String("name", "", "Playlist name")
+		mode := fs.String("mode", "album_shuffle", "Play mode (track_shuffle, album_shuffle, track_sequential, album_sequential)")
+		priority := fs.Int("priority", 10, "Strict priority tier (1..100; highest active tier wins)")
+		weight := fs.Int("weight", 10, "Relative weight among equal-priority playlists (1..100)")
+		artistFolder := fs.String("artist", "", "Optional Artist folder scope (e.g. Verdi, Queen)")
+		albumFolder := fs.String("album", "", "Optional Album folder scope (e.g. Aida, Innuendo)")
+		pauseMs := fs.Uint("pause-ms", 2500, "Breathing-room silence in ms between albums")
+		avoidTrackMin := fs.Int("avoid-track-min", 180, "Track repeat cooldown in minutes")
+		avoidAlbumMin := fs.Int("avoid-album-min", 720, "Album repeat cooldown in minutes")
+		avoidArtistMin := fs.Int("avoid-artist-min", 60, "Artist repeat cooldown in minutes (0 to disable for single-artist specials)")
+		avoidComposer := fs.Bool("avoid-composer", false, "Opt-in composer anti-repeat across performer folders")
+		recurrence := fs.String("recurrence", "", "Optional schedule recurrence (daily, weekly, monthly_nth_weekday, monthly_day, once)")
+		startLocal := fs.String("start", "", "Schedule start HH:MM in station timezone")
+		endLocal := fs.String("end", "", "Schedule end HH:MM in station timezone (supports overnight e.g. 22:00 -> 02:00)")
+		daysStr := fs.String("days", "", "Comma-separated weekdays (Sun,Mon,Tue,Wed,Thu,Fri,Sat)")
+		weekInterval := fs.Int("week-interval", 1, "Every N weeks for weekly recurrence")
+		nthWeekday := fs.Int("nth-weekday", 0, "Nth weekday (1..5 or -1 for last) for monthly_nth_weekday")
+		dayOfMonth := fs.Int("day-of-month", 0, "Day of month (1..31) for monthly_day")
+		startDate := fs.String("start-date", "", "Optional YYYY-MM-DD start bound")
+		endDate := fs.String("end-date", "", "Optional YYYY-MM-DD end bound")
+		_ = fs.Parse(args[1:])
+
+		store, err := state.Open(*dataDir, "localhost")
+		if err != nil {
+			fatal(err)
+		}
+		var scopes []playlist.PlaylistScope
+		if *artistFolder != "" || *albumFolder != "" {
+			scopes = append(scopes, playlist.PlaylistScope{
+				ArtistFolder: *artistFolder,
+				AlbumFolder:  *albumFolder,
+			})
+		}
+		var schedules []playlist.ScheduleRule
+		if *recurrence != "" || (*startLocal != "" && *endLocal != "") {
+			rk := playlist.RecurrenceKind(*recurrence)
+			if rk == "" {
+				rk = playlist.RecurrenceWeekly
+			}
+			schedules = append(schedules, playlist.ScheduleRule{
+				RecurrenceKind: rk,
+				StartTimeLocal: *startLocal,
+				EndTimeLocal:   *endLocal,
+				DaysOfWeekMask: parseDaysMask(*daysStr),
+				WeekInterval:   *weekInterval,
+				NthWeekday:     *nthWeekday,
+				DayOfMonth:     *dayOfMonth,
+				StartDate:      *startDate,
+				EndDate:        *endDate,
+			})
+		}
+
+		pl, st, err := store.UpsertPlaylist(*slug, playlist.Playlist{
+			Name:                   *name,
+			IsEnabled:              true,
+			PlayMode:               playlist.PlayMode(*mode),
+			Priority:               *priority,
+			Weight:                 *weight,
+			InterAlbumPauseMs:      uint32(*pauseMs),
+			AvoidSameTrackMinutes:  *avoidTrackMin,
+			AvoidSameAlbumMinutes:  *avoidAlbumMin,
+			AvoidSameArtistMinutes: *avoidArtistMin,
+			AvoidSameComposer:      *avoidComposer,
+			Scopes:                 scopes,
+			Schedules:              schedules,
+		})
+		if err != nil {
+			fatal(err)
+		}
+		if err := web.MaterializeStationArtifacts(store, *st, *runtimeDir); err != nil {
+			fatal(err)
+		}
+		sockPath := filepath.Join(*runtimeDir, "stations", st.Slug, "engine.sock")
+		snapPath := filepath.Join(*runtimeDir, "stations", st.Slug, "snapshot.json")
+		_ = runner.PushSnapshotOverSocket(sockPath, snapPath)
+
+		fmt.Printf("Saved playlist %q (#%d, mode=%s, priority=%d, weight=%d) on station %s.\n",
+			pl.Name, pl.ID, pl.PlayMode, pl.Priority, pl.Weight, st.Slug)
+
+	default:
+		fmt.Println("Usage: shostakovich playlist <list|create> [flags]")
+		os.Exit(1)
+	}
+}
+
+func runQueueSubcommand(args []string) {
+	if len(args) == 0 {
+		fmt.Println("Usage: shostakovich queue <next|skip-track|skip-album> [flags]")
+		os.Exit(1)
+	}
+	switch args[0] {
+	case "next":
+		fs := flag.NewFlagSet("queue next", flag.ExitOnError)
+		dataDir := fs.String("data-dir", "/var/db/shostakovich", "Data directory")
+		runtimeDir := fs.String("runtime-dir", "/var/run/shostakovich", "Runtime directory")
+		slug := fs.String("station", "", "Station slug")
+		artist := fs.String("artist", "", "Artist folder to queue after current Broadcast Unit")
+		album := fs.String("album", "", "Album folder to queue after current Broadcast Unit")
+		track := fs.String("track", "", "Relative track path to queue after current Broadcast Unit")
+		_ = fs.Parse(args[1:])
+
+		store, err := state.Open(*dataDir, "localhost")
+		if err != nil {
+			fatal(err)
+		}
+		unit, err := store.BuildManualUnit(*slug, *artist, *album, *track)
+		if err != nil {
+			fatal(err)
+		}
+		sockPath := filepath.Join(*runtimeDir, "stations", *slug, "engine.sock")
+		if _, err := runner.CallEngineRPC(sockPath, "engine.queue_next", unit); err != nil {
+			fatal(fmt.Errorf("push queue_next to live engine: %w", err))
+		}
+		fmt.Printf("Queued %s (%d tracks) to air right after the active Broadcast Unit completes.\n",
+			unit.UnitID, len(unit.Tracks))
+
+	case "skip-track":
+		fs := flag.NewFlagSet("queue skip-track", flag.ExitOnError)
+		runtimeDir := fs.String("runtime-dir", "/var/run/shostakovich", "Runtime directory")
+		slug := fs.String("station", "", "Station slug")
+		_ = fs.Parse(args[1:])
+		sockPath := filepath.Join(*runtimeDir, "stations", *slug, "engine.sock")
+		if _, err := runner.CallEngineRPC(sockPath, "engine.skip_track", nil); err != nil {
+			fatal(err)
+		}
+		fmt.Println("Skipped current track.")
+
+	case "skip-album":
+		fs := flag.NewFlagSet("queue skip-album", flag.ExitOnError)
+		runtimeDir := fs.String("runtime-dir", "/var/run/shostakovich", "Runtime directory")
+		slug := fs.String("station", "", "Station slug")
+		_ = fs.Parse(args[1:])
+		sockPath := filepath.Join(*runtimeDir, "stations", *slug, "engine.sock")
+		if _, err := runner.CallEngineRPC(sockPath, "engine.skip_unit", nil); err != nil {
+			fatal(err)
+		}
+		fmt.Println("Interrupted active album unit and advanced to the next Broadcast Unit.")
+
+	default:
+		fmt.Println("Usage: shostakovich queue <next|skip-track|skip-album> [flags]")
+		os.Exit(1)
+	}
+}
+
+func parseDaysMask(s string) uint8 {
+	if strings.TrimSpace(s) == "" {
+		return 0x7F
+	}
+	var mask uint8
+	for _, tok := range strings.Split(s, ",") {
+		switch strings.ToLower(strings.TrimSpace(tok)) {
+		case "sun", "sunday":
+			mask |= 1 << 0
+		case "mon", "monday":
+			mask |= 1 << 1
+		case "tue", "tues", "tuesday":
+			mask |= 1 << 2
+		case "wed", "wednesday":
+			mask |= 1 << 3
+		case "thu", "thur", "thurs", "thursday":
+			mask |= 1 << 4
+		case "fri", "friday":
+			mask |= 1 << 5
+		case "sat", "saturday":
+			mask |= 1 << 6
+		}
+	}
+	if mask == 0 {
+		return 0x7F
+	}
+	return mask
 }
 
 func fatal(err error) {
@@ -171,6 +418,12 @@ func printUsage() {
 	fmt.Println("  setup             Claim first platform owner (permanently disarms web setup)")
 	fmt.Println("  station create    Create a station and render portless nginx + loopback Icecast configs")
 	fmt.Println("  station list      List configured stations and their portless stream URLs")
+	fmt.Println("  library scan      Inspect Storage -> Artist -> Album Folder -> Multi-Disc Tracks")
+	fmt.Println("  playlist list     List Broadcast-Unit playlists, modes, priorities, and schedules")
+	fmt.Println("  playlist create   Create/update a Track/Album Shuffle playlist with scopes & recurrence")
+	fmt.Println("  queue next        Queue an album or track after the active Broadcast Unit completes")
+	fmt.Println("  queue skip-track  Skip current track (advances within active album)")
+	fmt.Println("  queue skip-album  Explicitly interrupt active album and advance to next Broadcast Unit")
 	fmt.Println("  metadata          List opt-in MusicBrainz, GnuDB, and Last.fm status (off by default)")
 	fmt.Println("  storage-example   Print sample FreeBSD ZFS off-jail preparation commands")
 	fmt.Println("  version           Print version information")

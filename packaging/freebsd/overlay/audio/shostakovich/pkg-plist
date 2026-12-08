@@ -3,6 +3,7 @@ bin/shostakovich-control
 bin/shostakovich-engine
 bin/shostakovich-runner
 %%DATADIR%%/migrations/0001_initial_schema.sql
+%%DATADIR%%/migrations/0002_broadcast_unit_playlists.sql
 %%DATADIR%%/nginx/station-vhost.conf.tmpl
 %%DATADIR%%/nginx/stream-dj-sni.conf.tmpl
 @dir(shostakovich,shostakovich,0750) /var/db/shostakovich

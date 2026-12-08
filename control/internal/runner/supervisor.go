@@ -181,6 +181,37 @@ func keepAliveLoop(ctx context.Context, bin string, args []string) {
 	}
 }
 
+// CallEngineRPC sends a u32be-framed JSON-RPC 2.0 request over the station's
+// Unix Domain Socket (`engine.sock`) and returns the raw JSON response frame.
+func CallEngineRPC(sockPath string, method string, params any) (json.RawMessage, error) {
+	reqPayload, err := json.Marshal(map[string]any{
+		"jsonrpc":          "2.0",
+		"protocol_version": ipc.ProtocolVersion,
+		"method":           method,
+		"params":           params,
+		"id":               1,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	conn, err := net.DialTimeout("unix", sockPath, 2*time.Second)
+	if err != nil {
+		return nil, fmt.Errorf("dial %s: %w", sockPath, err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+
+	if err := ipc.WriteFrame(conn, reqPayload); err != nil {
+		return nil, err
+	}
+	resp, err := ipc.ReadFrame(conn)
+	if err != nil {
+		return nil, err
+	}
+	return json.RawMessage(resp), nil
+}
+
 // PushSnapshotOverSocket sends an engine.apply_snapshot JSON-RPC 2.0 command
 // over the station's Unix Domain Socket using u32be framing.
 func PushSnapshotOverSocket(sockPath, snapPath string) error {
@@ -188,27 +219,6 @@ func PushSnapshotOverSocket(sockPath, snapPath string) error {
 	if err != nil {
 		return err
 	}
-	reqPayload, err := json.Marshal(map[string]any{
-		"jsonrpc":          "2.0",
-		"protocol_version": ipc.ProtocolVersion,
-		"method":           "engine.apply_snapshot",
-		"params":           json.RawMessage(snapRaw),
-		"id":               1,
-	})
-	if err != nil {
-		return err
-	}
-
-	conn, err := net.DialTimeout("unix", sockPath, 2*time.Second)
-	if err != nil {
-		return fmt.Errorf("dial %s: %w", sockPath, err)
-	}
-	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
-
-	if err := ipc.WriteFrame(conn, reqPayload); err != nil {
-		return err
-	}
-	_, err = ipc.ReadFrame(conn)
+	_, err = CallEngineRPC(sockPath, "engine.apply_snapshot", json.RawMessage(snapRaw))
 	return err
 }

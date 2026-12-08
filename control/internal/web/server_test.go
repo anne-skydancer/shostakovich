@@ -110,4 +110,67 @@ func TestEndToEndSetupDisarmLoginAndStationCreation(t *testing.T) {
 			t.Fatalf("missing materialized artifact %s: %v", rel, err)
 		}
 	}
+
+	// 6. Populate Storage -> Artist -> Album Folder -> Multi-Disc Tracks and configure an Album-Shuffle playlist
+	stationObj, err := st.GetStation("leningrad")
+	if err != nil {
+		t.Fatal(err)
+	}
+	aidaDir := filepath.Join(stationObj.MediaDir, "Verdi", "Aida")
+	queenDir := filepath.Join(stationObj.MediaDir, "Queen", "Innuendo")
+	if err := os.MkdirAll(aidaDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(queenDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range []string{"2-01 O patria mia.flac", "1 - 02 Celeste Aida.flac", "1-01 Prelude.flac"} {
+		_ = os.WriteFile(filepath.Join(aidaDir, f), []byte("stub"), 0o644)
+	}
+	_ = os.WriteFile(filepath.Join(queenDir, "01 - Innuendo.flac"), []byte("stub"), 0o644)
+
+	plBody, _ := json.Marshal(map[string]any{
+		"name":                      "All-Verdi Opera Special",
+		"is_enabled":                true,
+		"play_mode":                 "album_shuffle",
+		"priority":                  30,
+		"weight":                    10,
+		"inter_album_pause_ms":      3000,
+		"avoid_same_album_minutes":  720,
+		"avoid_same_artist_minutes": 0,
+		"scopes": []map[string]any{
+			{"artist_folder": "Verdi"},
+		},
+	})
+	plReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/stations/leningrad/playlists", bytes.NewReader(plBody))
+	plReq.Header.Set("Content-Type", "application/json")
+	for _, c := range cookies {
+		plReq.AddCookie(c)
+	}
+	plResp, err := http.DefaultClient.Do(plReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plResp.Body.Close()
+	if plResp.StatusCode != http.StatusCreated {
+		t.Fatalf("expected 201 Created for playlist upsert, got %d", plResp.StatusCode)
+	}
+
+	snapRaw, err := os.ReadFile(filepath.Join(runDir, "stations/leningrad/snapshot.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var snap state.EngineSnapshot
+	if err := json.Unmarshal(snapRaw, &snap); err != nil {
+		t.Fatal(err)
+	}
+	if len(snap.Units) == 0 || snap.Units[0].PlaylistName != "All-Verdi Opera Special" || snap.Units[0].Kind != "album" {
+		t.Fatalf("expected top planned BroadcastUnit from All-Verdi Opera Special, got %+v", snap.Units)
+	}
+	if len(snap.Units[0].Tracks) != 3 ||
+		snap.Units[0].Tracks[0].Title != "Prelude" ||
+		snap.Units[0].Tracks[1].Title != "Celeste Aida" ||
+		snap.Units[0].Tracks[2].Title != "O patria mia" {
+		t.Fatalf("expected Aida multi-disc tracks in strict Disc 1 -> Disc 2 order, got %+v", snap.Units[0].Tracks)
+	}
 }

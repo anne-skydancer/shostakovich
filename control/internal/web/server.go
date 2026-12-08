@@ -12,9 +12,12 @@ import (
 	"fmt"
 	"net/http"
 	"path/filepath"
+	"strings"
 	"sync"
 
 	"github.com/anne-skydancer/shostakovich/control/internal/edge"
+	"github.com/anne-skydancer/shostakovich/control/internal/playlist"
+	"github.com/anne-skydancer/shostakovich/control/internal/runner"
 	"github.com/anne-skydancer/shostakovich/control/internal/state"
 )
 
@@ -40,6 +43,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/v1/setup/claim", s.handleSetupClaim)
 	mux.HandleFunc("/api/v1/auth/login", s.handleLogin)
 	mux.HandleFunc("/api/v1/stations", s.handleStations)
+	mux.HandleFunc("/api/v1/stations/", s.handleStationSubroutes)
 	mux.HandleFunc("/api/v1/settings/metadata-services", s.handleMetadataServices)
 	mux.HandleFunc("/", s.handleIndex)
 	return mux
@@ -225,6 +229,119 @@ func (s *Server) handleStations(w http.ResponseWriter, r *http.Request) {
 
 	default:
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	}
+}
+
+func (s *Server) handleStationSubroutes(w http.ResponseWriter, r *http.Request) {
+	if !s.requireSession(w, r) {
+		return
+	}
+	// Expected path: /api/v1/stations/<slug>/<action>
+	trimmed := strings.TrimPrefix(r.URL.Path, "/api/v1/stations/")
+	parts := strings.Split(strings.Trim(trimmed, "/"), "/")
+	if len(parts) != 2 || parts[0] == "" {
+		http.NotFound(w, r)
+		return
+	}
+	slug, action := parts[0], parts[1]
+
+	switch action {
+	case "library":
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		cat, err := s.store.ScanStationCatalog(slug)
+		if err != nil {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, cat)
+
+	case "playlists":
+		switch r.Method {
+		case http.MethodGet:
+			st, err := s.store.GetStation(slug)
+			if err != nil {
+				writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+				return
+			}
+			writeJSON(w, http.StatusOK, st.Playlists)
+
+		case http.MethodPost:
+			var pl playlist.Playlist
+			if err := json.NewDecoder(r.Body).Decode(&pl); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid playlist JSON"})
+				return
+			}
+			saved, st, err := s.store.UpsertPlaylist(slug, pl)
+			if err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+				return
+			}
+			if err := MaterializeStationArtifacts(s.store, *st, s.runtimeDir); err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+				return
+			}
+			// Best-effort live push over engine.sock (preserves any currently playing album to completion!)
+			sockPath := filepath.Join(s.runtimeDir, "stations", st.Slug, "engine.sock")
+			snapPath := filepath.Join(s.runtimeDir, "stations", st.Slug, "snapshot.json")
+			_ = runner.PushSnapshotOverSocket(sockPath, snapPath)
+			writeJSON(w, http.StatusCreated, saved)
+
+		default:
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		}
+
+	case "queue-next":
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		var req struct {
+			ArtistFolder      string `json:"artist_folder"`
+			AlbumFolder       string `json:"album_folder"`
+			TrackRelativePath string `json:"track_relative_path"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+			return
+		}
+		unit, err := s.store.BuildManualUnit(slug, req.ArtistFolder, req.AlbumFolder, req.TrackRelativePath)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		sockPath := filepath.Join(s.runtimeDir, "stations", slug, "engine.sock")
+		pushedLive := true
+		if _, err := runner.CallEngineRPC(sockPath, "engine.queue_next", unit); err != nil {
+			pushedLive = false
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"queued_unit": unit,
+			"pushed_live": pushedLive,
+		})
+
+	case "skip-track":
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		sockPath := filepath.Join(s.runtimeDir, "stations", slug, "engine.sock")
+		_, err := runner.CallEngineRPC(sockPath, "engine.skip_track", nil)
+		writeJSON(w, http.StatusOK, map[string]any{"skipped_track": err == nil})
+
+	case "skip-album", "skip-unit":
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		sockPath := filepath.Join(s.runtimeDir, "stations", slug, "engine.sock")
+		_, err := runner.CallEngineRPC(sockPath, "engine.skip_unit", nil)
+		writeJSON(w, http.StatusOK, map[string]any{"skipped_album": err == nil})
+
+	default:
+		http.NotFound(w, r)
 	}
 }
 

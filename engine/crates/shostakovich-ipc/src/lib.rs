@@ -3,8 +3,8 @@
 #![forbid(unsafe_code)]
 
 //! Wire framing (`u32be` length-prefixed JSON-RPC 2.0 payloads), autonomous
-//! [`StationSnapshot`] schema, and static [`NowPlayingStatus`] payload for
-//! `shostakovich-runner` ↔ `shostakovich-engine`.
+//! [`StationSnapshot`] & [`BroadcastUnit`] schema, crash-resilient [`PlaybackCursorState`],
+//! and static [`NowPlayingStatus`] payload for `shostakovich-runner` ↔ `shostakovich-engine`.
 
 use serde::{Deserialize, Serialize};
 use shostakovich_codecs::OutputCodec;
@@ -37,7 +37,7 @@ pub struct HlsVariantSnapshot {
     pub bitrate_kbps: u16,
 }
 
-/// Materialized track entry in a station's autonomous playback queue.
+/// Materialized track entry inside a [`BroadcastUnit`] or legacy flat queue.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct QueuedTrack {
     pub media_id: u64,
@@ -45,6 +45,10 @@ pub struct QueuedTrack {
     pub title: String,
     pub artist: String,
     pub album: String,
+    #[serde(default = "default_disc_no")]
+    pub disc_number: u16,
+    #[serde(default)]
+    pub track_number: u32,
     pub track_lufs: Option<f32>,
     pub album_lufs: Option<f32>,
     #[serde(default)]
@@ -53,6 +57,58 @@ pub struct QueuedTrack {
     pub is_clipped: bool,
     #[serde(default)]
     pub clipped_play_count: u16,
+}
+
+const fn default_disc_no() -> u16 {
+    1
+}
+
+/// Granularity of an indivisible [`BroadcastUnit`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum BroadcastUnitKind {
+    #[default]
+    Track,
+    Album,
+    Intermission,
+}
+
+/// An indivisible Broadcast Unit: either a single track (`Track`), an entire multi-movement
+/// or multi-disc album folder played front-to-back (`Album`), or a between-unit station ID
+/// (`Intermission`). Schedule transitions, manual queue-next items, and intermissions only
+/// occur at Broadcast Unit boundaries—never cutting off a started album mid-work.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BroadcastUnit {
+    pub unit_id: String,
+    #[serde(default)]
+    pub kind: BroadcastUnitKind,
+    #[serde(default)]
+    pub playlist_id: i64,
+    #[serde(default)]
+    pub playlist_name: String,
+    #[serde(default)]
+    pub album_key: String,
+    #[serde(default)]
+    pub artist_key: String,
+    #[serde(default)]
+    pub composer_key: String,
+    /// Breathing-room silence rendered *after* the final track of this unit (`0 ms` inside the unit).
+    #[serde(default)]
+    pub pause_after_ms: u32,
+    #[serde(default)]
+    pub allow_mid_unit_intermissions: bool,
+    #[serde(default)]
+    pub tracks: Vec<QueuedTrack>,
+}
+
+/// Persisted active Broadcast-Unit cursor (`<run>/stations/<slug>/cursor.json`) enabling
+/// seamless mid-album resume after a host reboot or engine restart (e.g., resuming Act III
+/// Disc 2 Track 4 of *Aida* rather than dropping the opera or restarting Act I).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PlaybackCursorState {
+    pub active_unit: Option<BroadcastUnit>,
+    pub track_index_in_unit: usize,
+    pub unit_cursor: usize,
 }
 
 /// Autonomous station snapshot persisted to `<run>/stations/<slug>/snapshot.json`.
@@ -89,6 +145,10 @@ pub struct StationSnapshot {
     pub hls_segments_overhead: u16,
     #[serde(default)]
     pub hls_variants: Vec<HlsVariantSnapshot>,
+    /// Primary Broadcast-Unit rotation plan (`Track`, `Album`, `Intermission`).
+    #[serde(default)]
+    pub units: Vec<BroadcastUnit>,
+    /// Legacy/simple flat track queue fallback (each track treated as a 1-track `BroadcastUnit` when `units` is empty).
     #[serde(default)]
     pub queue: Vec<QueuedTrack>,
 }
@@ -129,6 +189,14 @@ pub struct NowPlayingStatus {
     pub now_playing_title: String,
     pub now_playing_artist: String,
     pub now_playing_album: String,
+    #[serde(default)]
+    pub now_playing_playlist: String,
+    #[serde(default)]
+    pub active_unit_kind: Option<BroadcastUnitKind>,
+    #[serde(default)]
+    pub unit_track_index: usize,
+    #[serde(default)]
+    pub unit_track_total: usize,
     pub is_live_dj: bool,
     pub samples_rendered_48k: u64,
     pub mounts: Vec<PublicMountUrl>,
@@ -137,10 +205,45 @@ pub struct NowPlayingStatus {
 }
 
 impl StationSnapshot {
+    /// Returns the station's planned [`BroadcastUnit`]s, automatically wrapping legacy flat
+    /// `queue` tracks as 1-track units when `units` is empty.
+    pub fn effective_units(&self) -> Vec<BroadcastUnit> {
+        if !self.units.is_empty() {
+            return self.units.clone();
+        }
+        self.queue
+            .iter()
+            .map(|t| BroadcastUnit {
+                unit_id: format!("track:{}", t.media_id),
+                kind: BroadcastUnitKind::Track,
+                playlist_id: 0,
+                playlist_name: String::from("General Rotation"),
+                album_key: t.album.clone(),
+                artist_key: t.artist.to_lowercase(),
+                composer_key: String::new(),
+                pause_after_ms: 0,
+                allow_mid_unit_intermissions: true,
+                tracks: vec![t.clone()],
+            })
+            .collect()
+    }
+
     /// Builds the portless public stream URLs (`http://<host>/<station>/stream/<mount>` and `https://...`)
     /// for `nowplaying.json`.
     pub fn build_now_playing(
         &self,
+        track: Option<&QueuedTrack>,
+        samples_rendered_48k: u64,
+    ) -> NowPlayingStatus {
+        self.build_now_playing_for_unit(None, 0, track, samples_rendered_48k)
+    }
+
+    /// Builds `nowplaying.json` enriched with active [`BroadcastUnit`] metadata (playlist name,
+    /// unit kind, and `1`-based track position within a multi-track album/opera).
+    pub fn build_now_playing_for_unit(
+        &self,
+        unit: Option<&BroadcastUnit>,
+        track_idx_zero_based: usize,
         track: Option<&QueuedTrack>,
         samples_rendered_48k: u64,
     ) -> NowPlayingStatus {
@@ -175,7 +278,25 @@ impl StationSnapshot {
 
         let (title, artist, album) = match track {
             Some(t) => (t.title.clone(), t.artist.clone(), t.album.clone()),
-            None => ("Station Standby".into(), self.station_name.clone(), String::new()),
+            None => (
+                "Station Standby".into(),
+                self.station_name.clone(),
+                String::new(),
+            ),
+        };
+
+        let (playlist_name, unit_kind, unit_pos, unit_total) = match unit {
+            Some(u) => (
+                u.playlist_name.clone(),
+                Some(u.kind),
+                if track.is_some() {
+                    track_idx_zero_based + 1
+                } else {
+                    0
+                },
+                u.tracks.len(),
+            ),
+            None => (String::new(), None, 0, 0),
         };
 
         NowPlayingStatus {
@@ -184,6 +305,10 @@ impl StationSnapshot {
             now_playing_title: title,
             now_playing_artist: artist,
             now_playing_album: album,
+            now_playing_playlist: playlist_name,
+            active_unit_kind: unit_kind,
+            unit_track_index: unit_pos,
+            unit_track_total: unit_total,
             is_live_dj: false,
             samples_rendered_48k,
             mounts,
@@ -330,6 +455,7 @@ mod tests {
                 name: "aac_128".into(),
                 bitrate_kbps: 128,
             }],
+            units: Vec::new(),
             queue: Vec::new(),
         };
 

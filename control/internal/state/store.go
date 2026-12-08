@@ -22,6 +22,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/anne-skydancer/shostakovich/control/internal/playlist"
 )
 
 var (
@@ -30,6 +32,7 @@ var (
 	ErrInvalidClaimCode = errors.New("state: invalid one-time setup claim secret")
 	ErrInvalidSlug      = errors.New("state: station slug must match ^[a-z0-9][a-z0-9-]{0,47}$")
 	ErrDuplicateStation = errors.New("state: station slug already exists")
+	ErrStationNotFound  = errors.New("state: station not found")
 	ErrAuthFailed       = errors.New("state: invalid credentials")
 )
 
@@ -91,48 +94,51 @@ type QueuedTrack struct {
 
 // EngineSnapshot matches Rust's shostakovich_ipc::StationSnapshot wire JSON schema.
 type EngineSnapshot struct {
-	StationSlug           string             `json:"station_slug"`
-	StationName           string             `json:"station_name"`
-	StationDescription    string             `json:"station_description"`
-	StationGenre          string             `json:"station_genre"`
-	PublicHost            string             `json:"public_host"`
-	IcecastLoopbackPort   uint16             `json:"icecast_loopback_port"`
-	IcecastSourceUser     string             `json:"icecast_source_user"`
-	IcecastSourcePassword string             `json:"icecast_source_password"`
-	DSPPreset             string             `json:"dsp_preset"`
-	TargetLUFS            float32            `json:"target_lufs"`
-	ShareEncoders         bool               `json:"share_encoders"`
-	Mounts                []MountConfig      `json:"mounts"`
-	EnableHLS             bool               `json:"enable_hls"`
-	HLSSegmentLengthSec   uint16             `json:"hls_segment_length_sec"`
-	HLSSegmentsInPlaylist uint16             `json:"hls_segments_in_playlist"`
-	HLSSegmentsOverhead   uint16             `json:"hls_segments_overhead"`
-	HLSVariants           []HLSVariantConfig `json:"hls_variants"`
-	Queue                 []QueuedTrack      `json:"queue"`
+	StationSlug           string                 `json:"station_slug"`
+	StationName           string                 `json:"station_name"`
+	StationDescription    string                 `json:"station_description"`
+	StationGenre          string                 `json:"station_genre"`
+	PublicHost            string                 `json:"public_host"`
+	IcecastLoopbackPort   uint16                 `json:"icecast_loopback_port"`
+	IcecastSourceUser     string                 `json:"icecast_source_user"`
+	IcecastSourcePassword string                 `json:"icecast_source_password"`
+	DSPPreset             string                 `json:"dsp_preset"`
+	TargetLUFS            float32                `json:"target_lufs"`
+	ShareEncoders         bool                   `json:"share_encoders"`
+	Mounts                []MountConfig          `json:"mounts"`
+	EnableHLS             bool                   `json:"enable_hls"`
+	HLSSegmentLengthSec   uint16                 `json:"hls_segment_length_sec"`
+	HLSSegmentsInPlaylist uint16                 `json:"hls_segments_in_playlist"`
+	HLSSegmentsOverhead   uint16                 `json:"hls_segments_overhead"`
+	HLSVariants           []HLSVariantConfig     `json:"hls_variants"`
+	Units                 []playlist.PlannedUnit `json:"units"`
+	Queue                 []QueuedTrack          `json:"queue"`
 }
 
 type Station struct {
-	ID                    int64              `json:"id"`
-	Slug                  string             `json:"slug"`
-	Name                  string             `json:"name"`
-	Description           string             `json:"description"`
-	Genre                 string             `json:"genre"`
-	Timezone              string             `json:"timezone"`
-	MediaDir              string             `json:"media_dir"`
-	RecordingsDir         string             `json:"recordings_dir"`
-	IcecastLoopbackPort   uint16             `json:"icecast_loopback_port"`
-	DJLoopbackPort        uint16             `json:"dj_loopback_port"`
-	IcecastSourcePassword string             `json:"-"`
-	IcecastAdminPassword  string             `json:"-"`
-	DSPPreset             string             `json:"dsp_preset"`
-	ShareEncoders         bool               `json:"share_encoders"`
-	EnableHLS             bool               `json:"enable_hls"`
-	HLSSegmentLengthSec   uint16             `json:"hls_segment_length_sec"`
-	HLSSegmentsInPlaylist uint16             `json:"hls_segments_in_playlist"`
-	HLSSegmentsOverhead   uint16             `json:"hls_segments_overhead"`
-	Mounts                []MountConfig      `json:"mounts"`
-	HLSVariants           []HLSVariantConfig `json:"hls_variants"`
-	CreatedAt             time.Time          `json:"created_at"`
+	ID                    int64                         `json:"id"`
+	Slug                  string                        `json:"slug"`
+	Name                  string                        `json:"name"`
+	Description           string                        `json:"description"`
+	Genre                 string                        `json:"genre"`
+	Timezone              string                        `json:"timezone"`
+	MediaDir              string                        `json:"media_dir"`
+	RecordingsDir         string                        `json:"recordings_dir"`
+	IcecastLoopbackPort   uint16                        `json:"icecast_loopback_port"`
+	DJLoopbackPort        uint16                        `json:"dj_loopback_port"`
+	IcecastSourcePassword string                        `json:"-"`
+	IcecastAdminPassword  string                        `json:"-"`
+	DSPPreset             string                        `json:"dsp_preset"`
+	ShareEncoders         bool                          `json:"share_encoders"`
+	EnableHLS             bool                          `json:"enable_hls"`
+	HLSSegmentLengthSec   uint16                        `json:"hls_segment_length_sec"`
+	HLSSegmentsInPlaylist uint16                        `json:"hls_segments_in_playlist"`
+	HLSSegmentsOverhead   uint16                        `json:"hls_segments_overhead"`
+	Mounts                []MountConfig                 `json:"mounts"`
+	HLSVariants           []HLSVariantConfig            `json:"hls_variants"`
+	Playlists             []playlist.Playlist           `json:"playlists"`
+	PlayHistory           []playlist.PlayHistoryEntry   `json:"play_history,omitempty"`
+	CreatedAt             time.Time                     `json:"created_at"`
 }
 
 // PersistedStation carries Icecast secrets on disk (mode 0600) while keeping them redacted from API responses.
@@ -408,6 +414,11 @@ func (s *Store) CreateStation(in CreateStationInput) (*Station, error) {
 		}
 	}
 
+	defaultMode := playlist.ModeTrackShuffle
+	if preset == "classical" {
+		defaultMode = playlist.ModeAlbumShuffle
+	}
+
 	st := Station{
 		ID:                    int64(idx + 1),
 		Slug:                  slug,
@@ -448,7 +459,10 @@ func (s *Store) CreateStation(in CreateStationInput) (*Station, error) {
 			},
 		},
 		HLSVariants: hlsVariants,
-		CreatedAt:   time.Now().UTC(),
+		Playlists: []playlist.Playlist{
+			playlist.DefaultGeneralPlaylist(defaultMode),
+		},
+		CreatedAt: time.Now().UTC(),
 	}
 
 	s.data.Stations = append(s.data.Stations, persistedStation{
@@ -489,14 +503,230 @@ func (s *Store) ListMetadataServices() []MetadataServiceConfig {
 	return out
 }
 
-// BuildEngineSnapshot scans playable audio files in the station's MediaDir and
-// builds an autonomous StationSnapshot ready for shostakovich-engine.
+func (s *Store) GetStation(slug string) (*Station, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	clean := strings.ToLower(strings.TrimSpace(slug))
+	for _, ps := range s.data.Stations {
+		if ps.Slug == clean {
+			stCopy := ps.Station
+			return &stCopy, nil
+		}
+	}
+	return nil, ErrStationNotFound
+}
+
+// ScanStationCatalog inspects Storage -> Artist -> Album Folder -> Ordered Tracks for a station.
+func (s *Store) ScanStationCatalog(slug string) (*playlist.LibraryCatalog, error) {
+	st, err := s.GetStation(slug)
+	if err != nil {
+		return nil, err
+	}
+	cat := playlist.ScanLibraryHierarchy([]playlist.StorageRoot{
+		{Name: "default", Path: st.MediaDir},
+	})
+	return &cat, nil
+}
+
+// UpsertPlaylist creates or updates a Broadcast-Unit playlist (matched case-insensitively by Name or ID)
+// on the given station and persists platform state atomically.
+func (s *Store) UpsertPlaylist(stationSlug string, pl playlist.Playlist) (*playlist.Playlist, *Station, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	cleanSlug := strings.ToLower(strings.TrimSpace(stationSlug))
+	stIdx := -1
+	for i := range s.data.Stations {
+		if s.data.Stations[i].Slug == cleanSlug {
+			stIdx = i
+			break
+		}
+	}
+	if stIdx < 0 {
+		return nil, nil, ErrStationNotFound
+	}
+
+	pl.Name = strings.TrimSpace(pl.Name)
+	if pl.Name == "" {
+		return nil, nil, errors.New("state: playlist name is required")
+	}
+	if pl.PlayMode == "" {
+		pl.PlayMode = playlist.ModeTrackShuffle
+	}
+	switch pl.PlayMode {
+	case playlist.ModeTrackShuffle, playlist.ModeAlbumShuffle, playlist.ModeTrackSequential, playlist.ModeAlbumSequential:
+	default:
+		return nil, nil, fmt.Errorf("state: unsupported play_mode %q", pl.PlayMode)
+	}
+	if pl.Priority <= 0 {
+		pl.Priority = 10
+	}
+	if pl.Priority > 100 {
+		pl.Priority = 100
+	}
+	if pl.Weight <= 0 {
+		pl.Weight = 10
+	}
+	if pl.Weight > 100 {
+		pl.Weight = 100
+	}
+
+	st := &s.data.Stations[stIdx].Station
+	replaced := false
+	var maxID int64
+	for i := range st.Playlists {
+		if st.Playlists[i].ID > maxID {
+			maxID = st.Playlists[i].ID
+		}
+		if (pl.ID > 0 && st.Playlists[i].ID == pl.ID) || strings.EqualFold(st.Playlists[i].Name, pl.Name) {
+			pl.ID = st.Playlists[i].ID
+			st.Playlists[i] = pl
+			replaced = true
+		}
+	}
+	if !replaced {
+		pl.ID = maxID + 1
+		st.Playlists = append(st.Playlists, pl)
+	}
+
+	if err := s.saveLocked(); err != nil {
+		return nil, nil, err
+	}
+	stCopy := *st
+	plCopy := pl
+	return &plCopy, &stCopy, nil
+}
+
+// BuildManualUnit resolves an operator "Queue Next" request for either a whole album folder
+// (artistFolder + albumFolder) or a specific track (relativePath) into an indivisible PlannedUnit.
+func (s *Store) BuildManualUnit(stationSlug, artistFolder, albumFolder, trackRelativePath string) (*playlist.PlannedUnit, error) {
+	st, err := s.GetStation(stationSlug)
+	if err != nil {
+		return nil, err
+	}
+	cat := playlist.ScanLibraryHierarchy([]playlist.StorageRoot{
+		{Name: "default", Path: st.MediaDir},
+	})
+
+	if strings.TrimSpace(trackRelativePath) != "" {
+		want := strings.ToLower(strings.Trim(strings.ReplaceAll(trackRelativePath, "\\", "/"), "/"))
+		for _, alb := range cat.Albums {
+			for _, trk := range alb.Tracks {
+				if strings.ToLower(trk.RelativePath) == want {
+					if trk.IsEncrypted {
+						return nil, errors.New("state: track is DRM-encrypted, cannot play")
+					}
+					u := &playlist.PlannedUnit{
+						UnitID:                    "manual:track:" + trk.RelativePath,
+						Kind:                      "track",
+						PlaylistName:              "Manual Queue",
+						AlbumKey:                  alb.AlbumKey,
+						ArtistKey:                 strings.ToLower(alb.Artist),
+						AllowMidUnitIntermissions: true,
+						Tracks: []playlist.PlannedTrack{{
+							MediaID:          trk.MediaID,
+							FilePath:         trk.FilePath,
+							Title:            trk.Title,
+							Artist:           trk.Artist,
+							Album:            trk.Album,
+							DiscNumber:       trk.DiscNumber,
+							TrackNumber:      trk.TrackNumber,
+							TrackLUFS:        trk.TrackLUFS,
+							AlbumLUFS:        trk.AlbumLUFS,
+							IsEncrypted:      trk.IsEncrypted,
+							IsClipped:        trk.IsClipped,
+							ClippedPlayCount: trk.ClippedPlayCount,
+						}},
+					}
+					return u, nil
+				}
+			}
+		}
+		return nil, errors.New("state: requested track not found in station storage")
+	}
+
+	matched := playlist.MatchingAlbums(cat, []playlist.PlaylistScope{{
+		ArtistFolder: strings.TrimSpace(artistFolder),
+		AlbumFolder:  strings.TrimSpace(albumFolder),
+	}})
+	if len(matched) == 0 {
+		return nil, errors.New("state: no playable album folder matched artist/album")
+	}
+	alb := matched[0]
+	tracks := make([]playlist.PlannedTrack, 0, len(alb.Tracks))
+	for _, trk := range alb.Tracks {
+		tracks = append(tracks, playlist.PlannedTrack{
+			MediaID:          trk.MediaID,
+			FilePath:         trk.FilePath,
+			Title:            trk.Title,
+			Artist:           trk.Artist,
+			Album:            trk.Album,
+			DiscNumber:       trk.DiscNumber,
+			TrackNumber:      trk.TrackNumber,
+			TrackLUFS:        trk.TrackLUFS,
+			AlbumLUFS:        trk.AlbumLUFS,
+			IsEncrypted:      trk.IsEncrypted,
+			IsClipped:        trk.IsClipped,
+			ClippedPlayCount: trk.ClippedPlayCount,
+		})
+	}
+	return &playlist.PlannedUnit{
+		UnitID:                    "manual:album:" + alb.AlbumKey,
+		Kind:                      "album",
+		PlaylistName:              "Manual Queue",
+		AlbumKey:                  alb.AlbumKey,
+		ArtistKey:                 strings.ToLower(alb.Artist),
+		PauseAfterMs:              2500,
+		AllowMidUnitIntermissions: false,
+		Tracks:                    tracks,
+	}, nil
+}
+
+// BuildEngineSnapshot scans Storage -> Artist -> Album Folder -> Tracks in the station's
+// MediaDir and plans autonomous Broadcast Units ready for shostakovich-engine.
 func (s *Store) BuildEngineSnapshot(st Station) EngineSnapshot {
+	return s.BuildEngineSnapshotAt(st, time.Now().UTC())
+}
+
+// BuildEngineSnapshotAt plans autonomous Broadcast Units evaluated at `now` in the station's IANA timezone.
+func (s *Store) BuildEngineSnapshotAt(st Station, now time.Time) EngineSnapshot {
 	s.mu.RLock()
 	pubHost := s.data.PublicHost
 	s.mu.RUnlock()
 
-	queue := scanAudioDirectory(st.MediaDir)
+	cat := playlist.ScanLibraryHierarchy([]playlist.StorageRoot{
+		{Name: "default", Path: st.MediaDir},
+	})
+	pls := st.Playlists
+	if len(pls) == 0 {
+		mode := playlist.ModeTrackShuffle
+		if st.DSPPreset == "classical" {
+			mode = playlist.ModeAlbumShuffle
+		}
+		pls = []playlist.Playlist{playlist.DefaultGeneralPlaylist(mode)}
+	}
+	units := playlist.PlanBroadcastUnits(cat, pls, st.PlayHistory, now, st.Timezone, 24, nil)
+
+	// Flatten legacy queue view as well for backwards-compatible inspection tools.
+	var flatQueue []QueuedTrack
+	for _, u := range units {
+		for _, t := range u.Tracks {
+			flatQueue = append(flatQueue, QueuedTrack{
+				MediaID:          t.MediaID,
+				FilePath:         t.FilePath,
+				Title:            t.Title,
+				Artist:           t.Artist,
+				Album:            t.Album,
+				TrackLUFS:        t.TrackLUFS,
+				AlbumLUFS:        t.AlbumLUFS,
+				IsEncrypted:      t.IsEncrypted,
+				IsClipped:        t.IsClipped,
+				ClippedPlayCount: t.ClippedPlayCount,
+			})
+		}
+	}
+
 	return EngineSnapshot{
 		StationSlug:           st.Slug,
 		StationName:           st.Name,
@@ -515,36 +745,9 @@ func (s *Store) BuildEngineSnapshot(st Station) EngineSnapshot {
 		HLSSegmentsInPlaylist: st.HLSSegmentsInPlaylist,
 		HLSSegmentsOverhead:   st.HLSSegmentsOverhead,
 		HLSVariants:           st.HLSVariants,
-		Queue:                 queue,
+		Units:                 units,
+		Queue:                 flatQueue,
 	}
-}
-
-func scanAudioDirectory(dir string) []QueuedTrack {
-	allowedExt := map[string]bool{
-		".flac": true, ".wav": true, ".aiff": true, ".aif": true,
-		".mp3": true, ".ogg": true, ".opus": true, ".m4a": true, ".aac": true,
-	}
-	var tracks []QueuedTrack
-	var nextID uint64 = 1
-	_ = filepath.WalkDir(dir, func(path string, d os.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
-			return nil
-		}
-		ext := strings.ToLower(filepath.Ext(d.Name()))
-		if !allowedExt[ext] {
-			return nil
-		}
-		base := strings.TrimSuffix(d.Name(), filepath.Ext(d.Name()))
-		tracks = append(tracks, QueuedTrack{
-			MediaID:  nextID,
-			FilePath: path,
-			Title:    base,
-		})
-		nextID++
-		return nil
-	})
-	sort.Slice(tracks, func(i, j int) bool { return tracks[i].FilePath < tracks[j].FilePath })
-	return tracks
 }
 
 func (s *Store) saveLocked() error {
