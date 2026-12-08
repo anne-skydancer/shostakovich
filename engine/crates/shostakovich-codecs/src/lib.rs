@@ -31,10 +31,16 @@ pub enum OutputCodec {
 pub enum Mp3EncoderBackend {
     /// High-speed general-music pure-Rust MP3 encoder (`rusty_mp3`).
     #[default]
-    #[serde(alias = "rusty", alias = "fast")]
+    #[serde(alias = "rusty", alias = "fast", alias = "")]
     RustyMp3,
     /// Classical & orchestral psychoacoustic pure-Rust port of `libmp3lame 3.100` (`mp3lame-rs`).
-    #[serde(alias = "lame", alias = "mp3lame-rs", alias = "classical")]
+    #[serde(
+        rename = "mp3lame_rs",
+        alias = "mp3_lame_rs",
+        alias = "mp3lame-rs",
+        alias = "lame",
+        alias = "classical"
+    )]
     Mp3LameRs,
 }
 

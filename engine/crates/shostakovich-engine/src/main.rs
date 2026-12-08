@@ -947,10 +947,19 @@ fn main() -> ExitCode {
 
     let station_dir = runtime_dir.join("stations").join(&station_slug);
     let snap_path = snapshot_arg.unwrap_or_else(|| station_dir.join("snapshot.json"));
-    let initial_snap = fs::read(&snap_path)
-        .ok()
-        .and_then(|b| serde_json::from_slice::<StationSnapshot>(&b).ok())
-        .unwrap_or_else(|| default_standby_snapshot(&station_slug));
+    let initial_snap = match fs::read(&snap_path) {
+        Ok(b) => match serde_json::from_slice::<StationSnapshot>(&b) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!(
+                    "shostakovich-engine warning: parse {} failed ({e}); using standby snapshot",
+                    snap_path.display()
+                );
+                default_standby_snapshot(&station_slug)
+            }
+        },
+        Err(_) => default_standby_snapshot(&station_slug),
+    };
 
     let dj_port = initial_snap.dj_loopback_port;
     let dj_lua = LuaAsyncWorker::spawn(initial_snap.lua_hooks.clone(), LuaSandboxLimits::default());

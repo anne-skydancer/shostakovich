@@ -73,6 +73,14 @@ const fn default_disc_no() -> u16 {
     1
 }
 
+fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 /// Granularity of an indivisible [`BroadcastUnit`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -107,7 +115,7 @@ pub struct BroadcastUnit {
     pub pause_after_ms: u32,
     #[serde(default)]
     pub allow_mid_unit_intermissions: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub tracks: Vec<QueuedTrack>,
 }
 
@@ -156,7 +164,7 @@ pub struct StationSnapshot {
     pub target_lufs: f32,
     #[serde(default)]
     pub share_encoders: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub dj_accounts: Vec<DjAccountSnapshot>,
     #[serde(default = "default_dj_crossfade_ms")]
     pub dj_crossfade_ms: u32,
@@ -166,9 +174,9 @@ pub struct StationSnapshot {
     pub record_live_dj: bool,
     #[serde(default)]
     pub recordings_dir: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub lua_hooks: Vec<LuaHookScript>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub mounts: Vec<MountSnapshot>,
     #[serde(default)]
     pub enable_hls: bool,
@@ -178,13 +186,13 @@ pub struct StationSnapshot {
     pub hls_segments_in_playlist: u16,
     #[serde(default = "default_hls_overhead")]
     pub hls_segments_overhead: u16,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub hls_variants: Vec<HlsVariantSnapshot>,
     /// Primary Broadcast-Unit rotation plan (`Track`, `Album`, `Intermission`).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub units: Vec<BroadcastUnit>,
     /// Legacy/simple flat track queue fallback (each track treated as a 1-track `BroadcastUnit` when `units` is empty).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub queue: Vec<QueuedTrack>,
 }
 
@@ -525,5 +533,40 @@ mod tests {
             np.hls_url_http.as_deref(),
             Some("http://radio.skydancer.net/symphony/hls/live.m3u8")
         );
+    }
+
+    #[test]
+    fn deserializes_go_nil_slice_nulls_cleanly() {
+        let go_json = r#"{
+            "station_slug": "verdi",
+            "station_name": "All-Verdi Opera House",
+            "public_host": "127.0.0.1",
+            "icecast_loopback_port": 18000,
+            "dj_loopback_port": 18005,
+            "icecast_source_user": "source",
+            "icecast_source_password": "secret",
+            "dsp_preset": "classical",
+            "dj_accounts": null,
+            "lua_hooks": null,
+            "mounts": [
+                {
+                    "mount_path": "/classical.mp3",
+                    "display_name": "192k Classical",
+                    "format": "mp3",
+                    "mp3_encoder": "mp3lame_rs",
+                    "bitrate_kbps": 192,
+                    "is_default": true,
+                    "is_public": false,
+                    "enable_autodj": true
+                }
+            ],
+            "hls_variants": null,
+            "units": null,
+            "queue": null
+        }"#;
+        let snap: StationSnapshot =
+            serde_json::from_str(go_json).expect("deserialize Go null slices cleanly");
+        assert_eq!(snap.mounts.len(), 1);
+        assert_eq!(snap.mounts[0].mp3_encoder, Mp3EncoderBackend::Mp3LameRs);
     }
 }

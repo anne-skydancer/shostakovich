@@ -1826,6 +1826,25 @@ func (s *Store) BuildEngineSnapshotAt(st Station, now time.Time) EngineSnapshot 
 		}
 	}
 
+	djAccts := st.DJAccounts
+	if djAccts == nil {
+		djAccts = []DJAccount{}
+	}
+	luaHooks := st.LuaHooks
+	if luaHooks == nil {
+		luaHooks = []LuaHookConfig{}
+	}
+	hlsVars := st.HLSVariants
+	if hlsVars == nil {
+		hlsVars = []HLSVariantConfig{}
+	}
+	if units == nil {
+		units = []playlist.PlannedUnit{}
+	}
+	if flatQueue == nil {
+		flatQueue = []QueuedTrack{}
+	}
+
 	return EngineSnapshot{
 		StationSlug:           st.Slug,
 		StationName:           st.Name,
@@ -1839,18 +1858,18 @@ func (s *Store) BuildEngineSnapshotAt(st Station, now time.Time) EngineSnapshot 
 		DSPPreset:             st.DSPPreset,
 		TargetLUFS:            -18.0,
 		ShareEncoders:         st.ShareEncoders,
-		DJAccounts:            st.DJAccounts,
+		DJAccounts:            djAccts,
 		DJCrossfadeMs:         djCrossfade,
 		DJReconnectGraceMs:    djGrace,
 		RecordLiveDJ:          st.RecordLiveDJ,
 		RecordingsDir:         st.RecordingsDir,
-		LuaHooks:              st.LuaHooks,
+		LuaHooks:              luaHooks,
 		Mounts:                normalizedMounts,
 		EnableHLS:             st.EnableHLS,
 		HLSSegmentLengthSec:   st.HLSSegmentLengthSec,
 		HLSSegmentsInPlaylist: st.HLSSegmentsInPlaylist,
 		HLSSegmentsOverhead:   st.HLSSegmentsOverhead,
-		HLSVariants:           st.HLSVariants,
+		HLSVariants:           hlsVars,
 		Units:                 units,
 		Queue:                 flatQueue,
 	}
