@@ -118,7 +118,7 @@ pub fn plan_encoder_groups(
 mod tests {
     use super::*;
     use crate::decoder::{DecodeError, decode_bytes_to_48k_stereo};
-    use crate::encoders::{OxiVorbisStreamEncoder, RustyMp3StreamEncoder};
+    use crate::encoders::{Mp3LameRsStreamEncoder, OxiVorbisStreamEncoder, RustyMp3StreamEncoder};
 
     fn sample_outputs() -> Vec<OutputSpec> {
         let aac128 = EncodingKey {
@@ -247,8 +247,25 @@ mod tests {
         mp3_enc.flush(&mut mp3_bytes).expect("flush mp3");
         assert!(mp3_bytes.len() > 2_000);
         let mp3_roundtrip =
-            decode_bytes_to_48k_stereo(mp3_bytes, Some("mp3")).expect("decode encoded mp3");
+            decode_bytes_to_48k_stereo(mp3_bytes.clone(), Some("mp3")).expect("decode encoded mp3");
         assert!(mp3_roundtrip.samples_48k_stereo.len() > 30_000);
+
+        // 1b. Encode to MP3 via Mp3LameRsStreamEncoder (pure-Rust libmp3lame) and decode back via Symphonia
+        let mut lame_enc = Mp3LameRsStreamEncoder::new(192);
+        let mut lame_bytes = Vec::new();
+        lame_enc
+            .encode_interleaved_f32(&decoded.samples_48k_stereo, &mut lame_bytes)
+            .expect("encode mp3lame-rs");
+        lame_enc.flush(&mut lame_bytes).expect("flush mp3lame-rs");
+        assert!(lame_bytes.len() > 2_000);
+        assert_eq!(lame_bytes.len() % 576, 0, "48 kHz 192 kbps CBR frames are 576 B");
+        assert_ne!(
+            lame_bytes, mp3_bytes,
+            "Mp3LameRsStreamEncoder must run genuine LAME Joint-Stereo + reservoir engine"
+        );
+        let lame_roundtrip =
+            decode_bytes_to_48k_stereo(lame_bytes, Some("mp3")).expect("decode mp3lame-rs mp3");
+        assert!(lame_roundtrip.samples_48k_stereo.len() > 30_000);
 
         // 2. Encode to Ogg Vorbis via OxiVorbisStreamEncoder and decode back via Symphonia
         let mut ogg_enc = OxiVorbisStreamEncoder::new(128).expect("init vorbis");

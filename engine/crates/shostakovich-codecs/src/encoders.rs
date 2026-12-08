@@ -8,6 +8,10 @@
 //!   for AAC-LC Icecast `.m4a` mounts and independent multi-bitrate `MPEG-TS` HLS outputs.
 
 use crate::{AudioEncoder, EncodingKey, Mp3EncoderBackend, OutputCodec};
+use mp3lame_rs::{
+    ChannelMode as LameChannelMode, EncoderConfig as LameEncoderConfig, LameEncoder,
+    RateMode as LameRateMode,
+};
 use oxivorbis::{Bitrate, BitrateMode, Channels, Encoder as VorbisEnc, Options, SampleRate};
 use rusty_mp3::Mp3Encode;
 use rusty_mp3::frame::ChannelMode as Mp3ChannelMode;
@@ -130,18 +134,26 @@ impl AudioEncoder for RustyMp3StreamEncoder {
     }
 }
 
-/// Classical & orchestral reference MP3 encoder slot (`mp3lame-rs`, pure-Rust port of `libmp3lame 3.100`).
-/// Delegates frame emission cleanly while `mp3lame-rs` completes differential LAME 3.100 qualification,
-/// preserving an isolated [`Mp3EncoderBackend::Mp3LameRs`] pipeline and [`EncodingKey`].
+/// Classical & acoustic reference MP3 encoder (`mp3lame-rs`, 100% safe pure-Rust port of `libmp3lame`).
+/// Runs LAME's `nspsytune` / `vbrpsy` psychoacoustic masking, `fs/4` transient short-block pre-echo
+/// protection, Johnston-Ferreira Mid/Side joint stereo, and Layer III bit reservoir at `48 kHz`.
 pub struct Mp3LameRsStreamEncoder {
     key: EncodingKey,
-    delegate: RustyMp3StreamEncoder,
+    inner: LameEncoder,
 }
 
 impl Mp3LameRsStreamEncoder {
-    /// Creates a `48 kHz` stereo `mp3lame-rs` stream encoder at `bitrate_kbps`.
+    /// Creates a `48 kHz` joint-stereo `mp3lame-rs` stream encoder at `bitrate_kbps` (`quality = 2`).
     pub fn new(bitrate_kbps: u16) -> Self {
         let kbps = nearest_valid_mpeg1_kbps(bitrate_kbps);
+        let inner = LameEncoder::new(LameEncoderConfig {
+            sample_rate_hz: ENGINE_SAMPLE_RATE_HZ,
+            channel_mode: LameChannelMode::JointStereo,
+            rate_mode: LameRateMode::Cbr { kbps },
+            quality: 2,
+            write_xing_lame_tag: false,
+        })
+        .expect("validated 48 kHz MPEG-1 CBR bitrate");
         Self {
             key: EncodingKey {
                 codec: OutputCodec::Mp3,
@@ -149,7 +161,7 @@ impl Mp3LameRsStreamEncoder {
                 sample_rate_hz: ENGINE_SAMPLE_RATE_HZ,
                 bitrate_kbps: kbps,
             },
-            delegate: RustyMp3StreamEncoder::new(kbps),
+            inner,
         }
     }
 }
@@ -164,11 +176,17 @@ impl AudioEncoder for Mp3LameRsStreamEncoder {
         pcm_48k_stereo: &[f32],
         out: &mut Vec<u8>,
     ) -> Result<(), String> {
-        self.delegate.encode_interleaved_f32(pcm_48k_stereo, out)
+        self.inner
+            .encode_interleaved_f32(pcm_48k_stereo, out)
+            .map(|_| ())
+            .map_err(|e| format!("mp3lame-rs frame encode failed: {e}"))
     }
 
     fn flush(&mut self, out: &mut Vec<u8>) -> Result<(), String> {
-        self.delegate.flush(out)
+        self.inner
+            .flush(out)
+            .map(|_| ())
+            .map_err(|e| format!("mp3lame-rs flush failed: {e}"))
     }
 }
 

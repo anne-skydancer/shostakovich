@@ -179,6 +179,11 @@ dependencies = [
 ]
 
 [[package]]
+name = "mp3lame-rs"
+version = "0.1.0"
+source = "git+https://github.com/anne-skydancer/mp3lame-rs.git?tag=v0.1.0#f87eb035382cbbb057dd974a23545a8bb87f024d"
+
+[[package]]
 name = "num-complex"
 version = "0.4.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -398,6 +403,7 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 name = "shostakovich-codecs"
 version = "0.1.0"
 dependencies = [
+ "mp3lame-rs",
  "oxivorbis",
  "rusty_mp3",
  "serde",

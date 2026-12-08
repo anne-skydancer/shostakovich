@@ -6,6 +6,7 @@ license.workspace = true
 description = "Symphonia decoder, DRM check, pure-Rust MP3/Vorbis encoders, FFmpeg AAC-LC/HLS, and Icecast 2.5 source client"
 
 [dependencies]
+mp3lame-rs = { workspace = true }
 oxivorbis = { workspace = true }
 rusty_mp3 = { workspace = true }
 serde = { workspace = true }

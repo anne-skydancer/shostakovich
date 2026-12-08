@@ -1,9 +1,3 @@
-===>  License GPLv3 accepted by the user
-===>   shostakovich-0.1.0.a5 depends on file: /usr/local/sbin/pkg - found
-===> Fetching all distfiles required by shostakovich-0.1.0.a5 for building
-===>  Extracting for shostakovich-0.1.0.a5
-=> SHA256 Checksum OK for anne-skydancer-shostakovich-v0.1.0-alpha5_GH0.tar.gz.
-===>  Moving crates to /tmp/shost-wrk/repos/shostakovich/packaging/freebsd/overlay/audio/shostakovich/work/shostakovich-0.1.0-alpha5/engine/cargo-crates
 CARGO_CRATES=	autocfg-1.5.1 \
 		bitflags-2.13.2 \
 		bstr-1.14.0 \
@@ -76,4 +70,5 @@ CARGO_CRATES=	autocfg-1.5.1 \
 		windows-link-0.2.1 \
 		windows-sys-0.61.2 \
 		winsafe-0.0.19 \
-		zmij-1.0.23
+		zmij-1.0.23 \
+		mp3lame-rs@git+https://github.com/anne-skydancer/mp3lame-rs.git?tag=v0.1.0\#f87eb035382cbbb057dd974a23545a8bb87f024d
