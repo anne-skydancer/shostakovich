@@ -1087,10 +1087,10 @@ func scanAndOverlayCatalog(st Station) playlist.LibraryCatalog {
 					trk.Composer = m.OverrideComposer
 				}
 				if m.OverrideDiscNumber != nil && *m.OverrideDiscNumber > 0 {
-					trk.DiscNumber = *m.OverrideDiscNumber
+					trk.DiscNumber = int(*m.OverrideDiscNumber)
 				}
 				if m.OverrideTrackNumber != nil && *m.OverrideTrackNumber > 0 {
-					trk.TrackNumber = *m.OverrideTrackNumber
+					trk.TrackNumber = int(*m.OverrideTrackNumber)
 				}
 				if cat.Albums[i].AlbumLUFS == nil && m.AlbumIntegratedLUFS != nil {
 					cat.Albums[i].AlbumLUFS = m.AlbumIntegratedLUFS

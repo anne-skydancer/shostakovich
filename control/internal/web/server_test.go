@@ -309,18 +309,18 @@ func TestEndToEndSetupDisarmLoginAndStationCreation(t *testing.T) {
 		"artist":        "Queen",
 		"album":         "Innuendo",
 	}, http.StatusOK)
-	pls, err := st.ListPlaylists("leningrad")
+	curStation, err := st.GetStation("leningrad")
 	if err != nil {
 		t.Fatal(err)
 	}
 	var randomSinglesID int64
-	for _, p := range pls {
+	for _, p := range curStation.Playlists {
 		if p.Name == "Random Singles" {
 			randomSinglesID = p.ID
 		}
 	}
 	if randomSinglesID == 0 {
-		t.Fatalf("expected Random Singles playlist in %+v", pls)
+		t.Fatalf("expected Random Singles playlist in %+v", curStation.Playlists)
 	}
 	doAuthedPost("/api/v1/stations/leningrad/playlists/add-items", map[string]any{
 		"playlist_id": randomSinglesID,
