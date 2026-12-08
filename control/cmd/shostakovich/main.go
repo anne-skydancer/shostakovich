@@ -375,8 +375,8 @@ func runPlaylistSubcommand(args []string) {
 			fatal(err)
 		}
 		for _, pl := range st.Playlists {
-			fmt.Printf("#%d %-26s mode=%-16s pure_random=%-5v prio=%-3d weight=%-3d pause=%dms schedules=%d\n",
-				pl.ID, pl.Name, pl.PlayMode, pl.PureRandom, pl.Priority, pl.Weight, pl.InterAlbumPauseMs, len(pl.Schedules))
+			fmt.Printf("#%d %-26s mode=%-16s prio=%-3d weight=%-3d pause=%dms schedules=%d\n",
+				pl.ID, pl.Name, pl.PlayMode, pl.Priority, pl.Weight, pl.InterAlbumPauseMs, len(pl.Schedules))
 		}
 
 	case "create":
@@ -385,8 +385,7 @@ func runPlaylistSubcommand(args []string) {
 		runtimeDir := fs.String("runtime-dir", "/var/run/shostakovich", "Runtime directory")
 		slug := fs.String("station", "", "Station slug")
 		name := fs.String("name", "", "Playlist name")
-		mode := fs.String("mode", "album_shuffle", "Play mode (track_shuffle, album_shuffle, track_sequential, album_sequential)")
-		pureRandom := fs.Bool("pure-random", false, "Toggle memoryless 1/N pure random instead of deck-style shuffle")
+		mode := fs.String("mode", "random_albums", "Play mode (random_albums, random_tracks, sequential_albums, sequential_tracks)")
 		priority := fs.Int("priority", 10, "Strict priority tier (1..100; highest active tier wins)")
 		weight := fs.Int("weight", 10, "Relative weight among equal-priority playlists (1..100)")
 		artistFolder := fs.String("artist", "", "Optional Artist folder scope (e.g. Verdi, Queen)")
@@ -441,7 +440,6 @@ func runPlaylistSubcommand(args []string) {
 			Name:                   *name,
 			IsEnabled:              true,
 			PlayMode:               playlist.PlayMode(*mode),
-			PureRandom:             *pureRandom,
 			Priority:               *priority,
 			Weight:                 *weight,
 			InterAlbumPauseMs:      uint32(*pauseMs),

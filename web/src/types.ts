@@ -42,7 +42,6 @@ export interface Playlist {
   is_jingle?: boolean;
   inter_album_pause_ms: number;
   allow_mid_album_intermissions: boolean;
-  pure_random: boolean;
   avoid_same_track_minutes: number;
   avoid_same_album_minutes: number;
   avoid_same_artist_minutes: number;

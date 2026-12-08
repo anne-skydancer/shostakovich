@@ -233,36 +233,38 @@ func TestScheduleRecurrenceOvernightBiweeklyAndMonthlyNthWeekday(t *testing.T) {
 	}
 }
 
-func TestPureRandomToggleEnablesMemorylessDiceRollAcrossTracks(t *testing.T) {
+func TestRandomTracksEnforcesDeckCycleAndNeverRepeatsBackToBack(t *testing.T) {
 	cat := sampleClassicalAndRockCatalog()
-	pure := Playlist{
+	randomTracks := Playlist{
 		ID:                     50,
-		Name:                   "Completely Random All Storage",
+		Name:                   "Random Tracks Rotation",
 		IsEnabled:              true,
 		PlayMode:               ModeTrackShuffle,
-		PureRandom:             true,
 		Priority:               10,
 		Weight:                 10,
-		AvoidSameTrackMinutes:  9999, // Must be bypassed when PureRandom is toggled ON!
-		AvoidSameArtistMinutes: 9999,
+		AvoidSameTrackMinutes:  180,
+		AvoidSameArtistMinutes: 0,
 	}
 
 	now := time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
 	rng := rand.New(rand.NewSource(7))
-	// Plan 30 draws across a 10-track catalog: memoryless 1/10 dice rolls MUST allow natural repeats!
-	units := PlanBroadcastUnits(cat, []Playlist{pure}, nil, now, "UTC", 30, rng)
+	units := PlanBroadcastUnits(cat, []Playlist{randomTracks}, nil, now, "UTC", 30, rng)
 	if len(units) != 30 {
 		t.Fatalf("expected 30 planned units, got %d", len(units))
 	}
-	seen := make(map[string]int)
-	repeatsFound := false
-	for _, u := range units {
-		seen[u.UnitID]++
-		if seen[u.UnitID] > 1 {
-			repeatsFound = true
+
+	// First 10 draws across a 10-track catalog must exhaust all 10 distinct tracks (deck cycle),
+	// and no two consecutive units across all 30 draws may ever repeat the same track.
+	firstCycle := make(map[string]bool)
+	for i, u := range units {
+		if i < 10 {
+			firstCycle[u.UnitID] = true
+		}
+		if i > 0 && units[i].UnitID == units[i-1].UnitID {
+			t.Fatalf("back-to-back track repeat at index %d: %s", i, u.UnitID)
 		}
 	}
-	if !repeatsFound {
-		t.Fatal("expected memoryless PureRandom draws to produce natural repeats across 30 picks of 10 tracks")
+	if len(firstCycle) != 10 {
+		t.Fatalf("expected full 10-track deck cycle before any repeat, got %d distinct tracks", len(firstCycle))
 	}
 }

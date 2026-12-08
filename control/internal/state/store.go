@@ -1634,11 +1634,15 @@ func (s *Store) UpsertPlaylist(stationSlug string, pl playlist.Playlist) (*playl
 	if pl.Name == "" {
 		return nil, nil, errors.New("state: playlist name is required")
 	}
-	if pl.PlayMode == "" {
-		pl.PlayMode = playlist.ModeTrackShuffle
-	}
 	switch pl.PlayMode {
-	case playlist.ModeTrackShuffle, playlist.ModeAlbumShuffle, playlist.ModeTrackSequential, playlist.ModeAlbumSequential:
+	case "random_albums", playlist.ModeAlbumShuffle:
+		pl.PlayMode = playlist.ModeAlbumShuffle
+	case "", "random_tracks", playlist.ModeTrackShuffle:
+		pl.PlayMode = playlist.ModeTrackShuffle
+	case "sequential_albums", playlist.ModeAlbumSequential:
+		pl.PlayMode = playlist.ModeAlbumSequential
+	case "sequential_tracks", playlist.ModeTrackSequential:
+		pl.PlayMode = playlist.ModeTrackSequential
 	default:
 		return nil, nil, fmt.Errorf("state: unsupported play_mode %q", pl.PlayMode)
 	}

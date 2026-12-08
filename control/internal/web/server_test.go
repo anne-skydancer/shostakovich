@@ -283,21 +283,20 @@ func TestEndToEndSetupDisarmLoginAndStationCreation(t *testing.T) {
 		t.Fatalf("expected immediate SFTP revocation when can_use_sftp toggled back to false, got err=%v", err)
 	}
 
-	// 10. Verify sample-accurate cue points, pure_random playlist toggle, and recorded-broadcast RSS 2.0 publishing
+	// 10. Verify sample-accurate cue points, random_tracks playlist alias, and recorded-broadcast RSS 2.0 publishing
 	doAuthedPost("/api/v1/stations/leningrad/media-cues", map[string]any{
-		"relative_path":     "Queen/Innuendo/01 - Innuendo.flac",
-		"cue_in_frames_48k": 48000,
+		"relative_path":      "Queen/Innuendo/01 - Innuendo.flac",
+		"cue_in_frames_48k":  48000,
 		"cue_out_frames_48k": 240000,
-		"crossfade_ms":      1500,
+		"crossfade_ms":       1500,
 	}, http.StatusOK)
 
 	doAuthedPost("/api/v1/stations/leningrad/playlists", map[string]any{
-		"name":        "Pure Random Singles",
-		"is_enabled":  true,
-		"play_mode":   "track_shuffle",
-		"pure_random": true,
-		"priority":    5,
-		"weight":      10,
+		"name":       "Random Singles",
+		"is_enabled": true,
+		"play_mode":  "random_tracks",
+		"priority":   5,
+		"weight":     10,
 	}, http.StatusCreated)
 
 	// Stage a recorded live broadcast MP3 in RecordingsDir and publish it to the station's RSS 2.0 podcast feed

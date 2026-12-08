@@ -64,10 +64,7 @@ type Playlist struct {
 	JingleEveryNUnits          int             `json:"jingle_every_n_units,omitempty"`
 	InterAlbumPauseMs          uint32          `json:"inter_album_pause_ms"`
 	AllowMidAlbumIntermissions bool            `json:"allow_mid_album_intermissions"`
-	// PureRandom switches track_shuffle / album_shuffle from deck-style cycle shuffle
-	// to a completely memoryless 1/N uniform dice roll on every selection.
-	PureRandom             bool            `json:"pure_random"`
-	AvoidSameTrackMinutes  int             `json:"avoid_same_track_minutes"`
+	AvoidSameTrackMinutes      int             `json:"avoid_same_track_minutes"`
 	AvoidSameAlbumMinutes      int             `json:"avoid_same_album_minutes"`
 	AvoidSameArtistMinutes     int             `json:"avoid_same_artist_minutes"`
 	AvoidSameComposer          bool            `json:"avoid_same_composer"`
@@ -636,9 +633,6 @@ func pickAlbumWithAntiRepeat(
 	if len(albums) == 1 {
 		return albums[0]
 	}
-	if pl.PureRandom {
-		return albums[rng.Intn(len(albums))]
-	}
 
 	albumCutoff := now.Add(-time.Duration(pl.AvoidSameAlbumMinutes) * time.Minute)
 	artistCutoff := now.Add(-time.Duration(pl.AvoidSameArtistMinutes) * time.Minute)
@@ -737,9 +731,6 @@ func pickTrackWithAntiRepeat(
 ) trackWithAlbum {
 	if len(tracks) == 1 {
 		return tracks[0]
-	}
-	if pl.PureRandom {
-		return tracks[rng.Intn(len(tracks))]
 	}
 
 	trackCutoff := now.Add(-time.Duration(pl.AvoidSameTrackMinutes) * time.Minute)

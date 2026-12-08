@@ -26,7 +26,6 @@ const App = {
       playlistForm: {
         name: "",
         play_mode: "album_shuffle",
-        pure_random: false,
         priority: 20,
         weight: 10,
         inter_album_pause_ms: 2500,
@@ -242,7 +241,6 @@ const App = {
             name: state.playlistForm.name,
             is_enabled: true,
             play_mode: state.playlistForm.play_mode,
-            pure_random: !!state.playlistForm.pure_random,
             priority: Number(state.playlistForm.priority),
             weight: Number(state.playlistForm.weight),
             inter_album_pause_ms: Number(state.playlistForm.inter_album_pause_ms),
@@ -676,7 +674,7 @@ const App = {
       <div class="shell" v-if="state.authedUser">
         <nav class="nav">
           <button :class="{active: state.activeTab==='stations'}" @click="state.activeTab='stations'">Stations & Streams</button>
-          <button :class="{active: state.activeTab==='playlists'}" @click="state.activeTab='playlists'">Playlists & Album Shuffle</button>
+          <button :class="{active: state.activeTab==='playlists'}" @click="state.activeTab='playlists'">Playlists & Scheduling</button>
           <button :class="{active: state.activeTab==='media'}" @click="state.activeTab='media'">Media, Cues & SFTP</button>
           <button :class="{active: state.activeTab==='dsp'}" @click="state.activeTab='dsp'">DSP, WebDJ & Lua</button>
           <button :class="{active: state.activeTab==='podcasts'}" @click="state.activeTab='podcasts'">Podcasts & Recordings</button>
@@ -745,9 +743,10 @@ const App = {
                   <tr v-for="p in currentStation.playlists" :key="p.id">
                     <td><strong>{{ p.name }}</strong></td>
                     <td>
-                      <code>{{ p.play_mode }}</code>
-                      <span class="badge warn" v-if="p.pure_random">random</span>
-                      <span class="badge" v-else>deck shuffle</span>
+                      <span v-if="p.play_mode==='album_shuffle'">Random Albums</span>
+                      <span v-else-if="p.play_mode==='track_shuffle'">Random Tracks</span>
+                      <span v-else-if="p.play_mode==='album_sequential'">Sequential Albums</span>
+                      <span v-else>Sequential Tracks</span>
                     </td>
                     <td>{{ p.priority }}</td>
                     <td>{{ p.weight }}</td>
@@ -765,10 +764,10 @@ const App = {
                 <div>
                   <label>Playback Mode</label>
                   <select v-model="state.playlistForm.play_mode">
-                    <option value="album_shuffle">Album Shuffle (Random Whole Albums, Sequential Tracks)</option>
-                    <option value="track_shuffle">Track Shuffle (Random Individual Tracks)</option>
-                    <option value="album_sequential">Album Sequential</option>
-                    <option value="track_sequential">Track Sequential</option>
+                    <option value="album_shuffle">Random Albums (Whole Albums, Gapless Sequential Tracks)</option>
+                    <option value="track_shuffle">Random Tracks (Individual Tracks)</option>
+                    <option value="album_sequential">Sequential Albums</option>
+                    <option value="track_sequential">Sequential Tracks</option>
                   </select>
                 </div>
                 <div><label>Inter-Album Breathing Pause (ms)</label><input type="number" v-model="state.playlistForm.inter_album_pause_ms"></div>
@@ -795,12 +794,6 @@ const App = {
                 </div>
                 <div><label>Start HH:MM (Station TZ)</label><input type="text" v-model="state.playlistForm.start_time_local" placeholder="18:00"></div>
                 <div><label>End HH:MM (Supports Overnight 22:00 -> 02:00)</label><input type="text" v-model="state.playlistForm.end_time_local" placeholder="22:00"></div>
-              </div>
-              <div class="row" style="margin-bottom:0.8rem">
-                <label>
-                  <input type="checkbox" v-model="state.playlistForm.pure_random">
-                  <strong>Random</strong> (ignore deck cycle &amp; anti-repeat cooldowns)
-                </label>
               </div>
               <button class="btn primary" @click="savePlaylist">Save Playlist</button>
             </div>
