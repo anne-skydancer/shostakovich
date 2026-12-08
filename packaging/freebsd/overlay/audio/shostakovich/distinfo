@@ -1,4 +1,4 @@
-TIMESTAMP = 1796728171
+TIMESTAMP = 1796728340
 SHA256 (rust/crates/autocfg-1.5.1.crate) = f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53
 SIZE (rust/crates/autocfg-1.5.1.crate) = 18911
 SHA256 (rust/crates/bitflags-2.13.2.crate) = 3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06
@@ -145,5 +145,5 @@ SHA256 (rust/crates/winsafe-0.0.19.crate) = d135d17ab770252ad95e9a872d365cf3090e
 SIZE (rust/crates/winsafe-0.0.19.crate) = 492820
 SHA256 (rust/crates/zmij-1.0.23.crate) = 29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b
 SIZE (rust/crates/zmij-1.0.23.crate) = 28612
-SHA256 (anne-skydancer-shostakovich-0.1.0-v0.1.0-r6_GH0.tar.gz) = 358313ae14363fa73b44583d35a96841635a1b574710c33b2632e1e152fa7de4
-SIZE (anne-skydancer-shostakovich-0.1.0-v0.1.0-r6_GH0.tar.gz) = 1922182
+SHA256 (anne-skydancer-shostakovich-0.1.0-v0.1.0-r7_GH0.tar.gz) = ba07d8c2d40bfe70dc96d5ab4572efad9a9ddfbea8d3cd0c40dfc072edb78514
+SIZE (anne-skydancer-shostakovich-0.1.0-v0.1.0-r7_GH0.tar.gz) = 1922275
