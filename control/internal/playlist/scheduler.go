@@ -351,7 +351,7 @@ func MatchingPlaylistAlbums(cat LibraryCatalog, pl Playlist) []AlbumFolder {
 			AlbumFolder:  pl.Name,
 			Artist:       firstAlb.Artist,
 			Composer:     firstAlb.Composer,
-			Album:        pl.Name,
+			AlbumTitle:   pl.Name,
 			AlbumLUFS:    firstAlb.AlbumLUFS,
 			Tracks:       curatedTracks,
 		})

@@ -309,16 +309,29 @@ func TestEndToEndSetupDisarmLoginAndStationCreation(t *testing.T) {
 		"artist":        "Queen",
 		"album":         "Innuendo",
 	}, http.StatusOK)
+	pls, err := st.ListPlaylists("leningrad")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var randomSinglesID int64
+	for _, p := range pls {
+		if p.Name == "Random Singles" {
+			randomSinglesID = p.ID
+		}
+	}
+	if randomSinglesID == 0 {
+		t.Fatalf("expected Random Singles playlist in %+v", pls)
+	}
 	doAuthedPost("/api/v1/stations/leningrad/playlists/add-items", map[string]any{
-		"playlist_id": 2,
+		"playlist_id": randomSinglesID,
 		"track_paths": []string{"Queen/Innuendo/01 - Innuendo.flac"},
 	}, http.StatusOK)
 	doAuthedPost("/api/v1/stations/leningrad/playlists/toggle", map[string]any{
-		"id":         2,
+		"id":         randomSinglesID,
 		"is_enabled": false,
 	}, http.StatusOK)
 	doAuthedPost("/api/v1/stations/leningrad/playlists/delete", map[string]any{
-		"id": 2,
+		"id": randomSinglesID,
 	}, http.StatusOK)
 
 	// Stage a recorded live broadcast MP3 in RecordingsDir and publish it to the station's RSS 2.0 podcast feed

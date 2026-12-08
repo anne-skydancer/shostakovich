@@ -4,6 +4,7 @@ package playlist
 
 import (
 	"math/rand"
+	"strings"
 	"testing"
 	"time"
 )
@@ -279,9 +280,9 @@ func TestCuratedPlaylistTrackPathsPreservesOperatorProgramOrder(t *testing.T) {
 		Priority:  95,
 		Weight:    10,
 		TrackPaths: []string{
-			"Queen/Innuendo/01 - Innuendo.flac",
-			"Verdi/Aida/1-01 Prelude.flac",
-			"Verdi/Rigoletto/1-01 Preludio.flac",
+			"StationIDs/Default/01 ID.flac",
+			"Verdi/Aida/1 - 01 Prelude.flac",
+			"Verdi/Rigoletto/01 Preludio.flac",
 		},
 	}
 
@@ -290,7 +291,7 @@ func TestCuratedPlaylistTrackPathsPreservesOperatorProgramOrder(t *testing.T) {
 	if len(units) != 3 {
 		t.Fatalf("expected 3 curated units, got %d", len(units))
 	}
-	if units[0].Tracks[0].Title != "01 - Innuendo" && units[0].Tracks[0].Artist != "Queen" {
+	if units[0].Tracks[0].Title != "Top of Hour ID" {
 		t.Fatalf("unexpected 1st curated track: %+v", units[0].Tracks[0])
 	}
 	if !strings.Contains(units[1].Tracks[0].FilePath, "Aida") || !strings.Contains(units[2].Tracks[0].FilePath, "Rigoletto") {
