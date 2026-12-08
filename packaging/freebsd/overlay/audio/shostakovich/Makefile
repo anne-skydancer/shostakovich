@@ -1,5 +1,4 @@
 PORTNAME=	shostakovich
-DISTVERSIONPREFIX=	v
 DISTVERSION=	0.1.0
 CATEGORIES=	audio www
 
@@ -25,6 +24,7 @@ CGO_ENABLED=	0
 USE_GITHUB=	yes
 GH_ACCOUNT=	anne-skydancer
 GH_PROJECT=	shostakovich
+GH_TAGNAME=	v0.1.0-r1
 
 UID_FILES=	${PORTSDIR}/UIDs ${.CURDIR}/../../UIDs
 GID_FILES=	${PORTSDIR}/GIDs ${.CURDIR}/../../GIDs
