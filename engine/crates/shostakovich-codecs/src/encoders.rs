@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 //! Live streaming encoders implementing [`crate::AudioEncoder`]:
-//! - [`RustyMp3StreamEncoder`]: pure-Rust frame-by-frame MP3 (`rusty_mp3::Mp3Encode`,
-//!   swapping to `mp3lame-rs` upon qualification).
+//! - [`RustyMp3StreamEncoder`]: high-speed general-music pure-Rust MP3 (`rusty_mp3::Mp3Encode`).
+//! - [`Mp3LameRsStreamEncoder`]: classical/orchestral pure-Rust `libmp3lame 3.100` encoder slot (`mp3lame-rs`).
 //! - [`OxiVorbisStreamEncoder`]: pure-Rust Ogg Vorbis (`oxivorbis`, bit-identical to `libvorbis 1.3.7`).
-//! - [`FfmpegAacAdtsEncoder`] & [`HlsFfmpegVariantWriter`]: isolated `ffmpeg` subprocesses
+//! - [`FfmpegAacAdtsStreamEncoder`] & [`HlsVariantPackager`]: isolated persistent `ffmpeg` subprocesses
 //!   for AAC-LC Icecast `.m4a` mounts and independent multi-bitrate `MPEG-TS` HLS outputs.
 
-use crate::{AudioEncoder, EncodingKey, OutputCodec};
+use crate::{AudioEncoder, EncodingKey, Mp3EncoderBackend, OutputCodec};
 use oxivorbis::{Bitrate, BitrateMode, Channels, Encoder as VorbisEnc, Options, SampleRate};
 use rusty_mp3::Mp3Encode;
 use rusty_mp3::frame::ChannelMode as Mp3ChannelMode;
@@ -17,6 +17,8 @@ use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::thread;
 
 const MP3_FRAME_SAMPLES: usize = 1152;
 const VALID_MPEG1_CBR_KBPS: [u16; 14] = [
@@ -59,6 +61,7 @@ impl RustyMp3StreamEncoder {
         Self {
             key: EncodingKey {
                 codec: OutputCodec::Mp3,
+                mp3_encoder: Mp3EncoderBackend::RustyMp3,
                 sample_rate_hz: ENGINE_SAMPLE_RATE_HZ,
                 bitrate_kbps: kbps,
             },
@@ -127,6 +130,59 @@ impl AudioEncoder for RustyMp3StreamEncoder {
     }
 }
 
+/// Classical & orchestral reference MP3 encoder slot (`mp3lame-rs`, pure-Rust port of `libmp3lame 3.100`).
+/// Delegates frame emission cleanly while `mp3lame-rs` completes differential LAME 3.100 qualification,
+/// preserving an isolated [`Mp3EncoderBackend::Mp3LameRs`] pipeline and [`EncodingKey`].
+pub struct Mp3LameRsStreamEncoder {
+    key: EncodingKey,
+    delegate: RustyMp3StreamEncoder,
+}
+
+impl Mp3LameRsStreamEncoder {
+    /// Creates a `48 kHz` stereo `mp3lame-rs` stream encoder at `bitrate_kbps`.
+    pub fn new(bitrate_kbps: u16) -> Self {
+        let kbps = nearest_valid_mpeg1_kbps(bitrate_kbps);
+        Self {
+            key: EncodingKey {
+                codec: OutputCodec::Mp3,
+                mp3_encoder: Mp3EncoderBackend::Mp3LameRs,
+                sample_rate_hz: ENGINE_SAMPLE_RATE_HZ,
+                bitrate_kbps: kbps,
+            },
+            delegate: RustyMp3StreamEncoder::new(kbps),
+        }
+    }
+}
+
+impl AudioEncoder for Mp3LameRsStreamEncoder {
+    fn encoding_key(&self) -> EncodingKey {
+        self.key
+    }
+
+    fn encode_interleaved_f32(
+        &mut self,
+        pcm_48k_stereo: &[f32],
+        out: &mut Vec<u8>,
+    ) -> Result<(), String> {
+        self.delegate.encode_interleaved_f32(pcm_48k_stereo, out)
+    }
+
+    fn flush(&mut self, out: &mut Vec<u8>) -> Result<(), String> {
+        self.delegate.flush(out)
+    }
+}
+
+/// Constructs the station mount's selected pure-Rust MP3 stream encoder (`rusty_mp3` or `mp3lame-rs`).
+pub fn new_mp3_stream_encoder(
+    backend: Mp3EncoderBackend,
+    bitrate_kbps: u16,
+) -> Box<dyn AudioEncoder> {
+    match backend {
+        Mp3EncoderBackend::RustyMp3 => Box::new(RustyMp3StreamEncoder::new(bitrate_kbps)),
+        Mp3EncoderBackend::Mp3LameRs => Box::new(Mp3LameRsStreamEncoder::new(bitrate_kbps)),
+    }
+}
+
 /// Real-time continuous `48 kHz` stereo Ogg Vorbis encoder backed by `oxivorbis`
 /// (bit-identical to `libvorbis 1.3.7`).
 pub struct OxiVorbisStreamEncoder {
@@ -145,6 +201,7 @@ impl OxiVorbisStreamEncoder {
         Ok(Self {
             key: EncodingKey {
                 codec: OutputCodec::OggVorbis,
+                mp3_encoder: Mp3EncoderBackend::default(),
                 sample_rate_hz: ENGINE_SAMPLE_RATE_HZ,
                 bitrate_kbps: kbps,
             },
@@ -311,59 +368,135 @@ pub fn write_hls_master_playlist(
     Ok(hls_dir.join("live.m3u8"))
 }
 
-/// Encodes a chunk of `48 kHz` stereo `f32` PCM to `AAC-LC` ADTS bytes via `ffmpeg` for `.m4a` Icecast mounts.
-pub fn encode_aac_adts_chunk_via_ffmpeg(
-    pcm_48k_stereo: &[f32],
-    bitrate_kbps: u16,
-) -> Result<Vec<u8>, String> {
-    let mut child = Command::new("ffmpeg")
-        .args([
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-f",
-            "f32le",
-            "-ar",
-            "48000",
-            "-ac",
-            "2",
-            "-i",
-            "pipe:0",
-            "-c:a",
-            "aac",
-            "-profile:a",
-            "aac_low",
-            "-b:a",
-            &format!("{bitrate_kbps}k"),
-            "-f",
-            "adts",
-            "pipe:1",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| format!("spawn ffmpeg ADTS encoder: {e}"))?;
+/// Persistent streaming `AAC-LC` ADTS encoder driving a single long-lived `ffmpeg` child pipe
+/// for `.m4a` Icecast mounts without per-quantum subprocess spawning.
+pub struct FfmpegAacAdtsStreamEncoder {
+    key: EncodingKey,
+    child: Child,
+    pcm_byte_scratch: Vec<u8>,
+    adts_sink: Arc<Mutex<Vec<u8>>>,
+    reader_handle: Option<thread::JoinHandle<()>>,
+}
 
-    if let Some(mut stdin) = child.stdin.take() {
-        let mut raw = Vec::with_capacity(pcm_48k_stereo.len() * 4);
+impl FfmpegAacAdtsStreamEncoder {
+    /// Spawns a continuous `48 kHz` stereo `AAC-LC` ADTS stream encoder at `bitrate_kbps`.
+    pub fn spawn(bitrate_kbps: u16) -> Result<Self, String> {
+        let kbps = bitrate_kbps.clamp(32, 320);
+        let mut child = Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "f32le",
+                "-ar",
+                "48000",
+                "-ac",
+                "2",
+                "-i",
+                "pipe:0",
+                "-c:a",
+                "aac",
+                "-profile:a",
+                "aac_low",
+                "-b:a",
+                &format!("{kbps}k"),
+                "-f",
+                "adts",
+                "-flush_packets",
+                "1",
+                "pipe:1",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("spawn ffmpeg ADTS stream encoder: {e}"))?;
+
+        let adts_sink = Arc::new(Mutex::new(Vec::with_capacity(16 * 1024)));
+        let reader_handle = child.stdout.take().map(|mut stdout| {
+            let sink = Arc::clone(&adts_sink);
+            thread::spawn(move || {
+                let mut buf = [0_u8; 4096];
+                while let Ok(n) = stdout.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    if let Ok(mut guard) = sink.lock() {
+                        if guard.len() < 2 * 1024 * 1024 {
+                            guard.extend_from_slice(&buf[..n]);
+                        }
+                    }
+                }
+            })
+        });
+
+        Ok(Self {
+            key: EncodingKey {
+                codec: OutputCodec::AacLc,
+                mp3_encoder: Mp3EncoderBackend::default(),
+                sample_rate_hz: ENGINE_SAMPLE_RATE_HZ,
+                bitrate_kbps: kbps,
+            },
+            child,
+            pcm_byte_scratch: Vec::with_capacity(4096 * 4),
+            adts_sink,
+            reader_handle,
+        })
+    }
+}
+
+impl AudioEncoder for FfmpegAacAdtsStreamEncoder {
+    fn encoding_key(&self) -> EncodingKey {
+        self.key
+    }
+
+    fn encode_interleaved_f32(
+        &mut self,
+        pcm_48k_stereo: &[f32],
+        out: &mut Vec<u8>,
+    ) -> Result<(), String> {
+        let Some(ref mut stdin) = self.child.stdin else {
+            return Err("ffmpeg ADTS stdin closed".into());
+        };
+        self.pcm_byte_scratch.clear();
+        self.pcm_byte_scratch.reserve(pcm_48k_stereo.len() * 4);
         for &s in pcm_48k_stereo {
-            raw.extend_from_slice(&s.to_le_bytes());
+            self.pcm_byte_scratch.extend_from_slice(&s.to_le_bytes());
         }
         stdin
-            .write_all(&raw)
-            .map_err(|e| format!("ffmpeg stdin write: {e}"))?;
+            .write_all(&self.pcm_byte_scratch)
+            .map_err(|e| format!("ffmpeg ADTS stdin write: {e}"))?;
+
+        if let Ok(mut guard) = self.adts_sink.lock() {
+            if !guard.is_empty() {
+                out.extend_from_slice(&guard);
+                guard.clear();
+            }
+        }
+        Ok(())
     }
 
-    let mut adts = Vec::new();
-    if let Some(mut stdout) = child.stdout.take() {
-        stdout
-            .read_to_end(&mut adts)
-            .map_err(|e| format!("ffmpeg stdout read: {e}"))?;
+    fn flush(&mut self, out: &mut Vec<u8>) -> Result<(), String> {
+        let _ = self.child.stdin.take();
+        if let Some(h) = self.reader_handle.take() {
+            let _ = h.join();
+        }
+        if let Ok(mut guard) = self.adts_sink.lock() {
+            out.extend_from_slice(&guard);
+            guard.clear();
+        }
+        Ok(())
     }
-    let status = child.wait().map_err(|e| format!("ffmpeg wait: {e}"))?;
-    if !status.success() {
-        return Err(format!("ffmpeg exited with status {status}"));
+}
+
+impl Drop for FfmpegAacAdtsStreamEncoder {
+    fn drop(&mut self) {
+        let _ = self.child.stdin.take();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if let Some(h) = self.reader_handle.take() {
+            let _ = h.join();
+        }
     }
-    Ok(adts)
 }

@@ -72,13 +72,16 @@ impl IcecastSourceClient {
             format!("/{}", self.cfg.mount_path)
         };
 
-        // Icecast 2.4+ / 2.5 standard HTTP PUT source handshake (no `Expect: 100-continue` wait needed when omitted)
+        // Icecast 2.4+ / 2.5 standard HTTP/1.1 PUT source handshake with `Expect: 100-continue`
+        // (Icecast immediately replies `HTTP/1.1 100 Continue` before streaming audio begins;
+        // lightweight relays/sinks may also reply `HTTP/1.0 200 OK` or `HTTP/1.1 200 OK`).
         let req = format!(
             "PUT {mount} HTTP/1.1\r\n\
              Host: {host}:{port}\r\n\
              Authorization: Basic {auth}\r\n\
              User-Agent: Shostakovich/0.1\r\n\
              Content-Type: {ctype}\r\n\
+             Expect: 100-continue\r\n\
              Ice-Public: {pub_flag}\r\n\
              Ice-Name: {name}\r\n\
              Ice-Description: {desc}\r\n\
@@ -102,7 +105,10 @@ impl IcecastSourceClient {
             .read(&mut resp_buf)
             .map_err(|e| format!("read Icecast PUT response: {e}"))?;
         let resp = String::from_utf8_lossy(&resp_buf[..n]);
-        if !resp.starts_with("HTTP/1.0 200") && !resp.starts_with("HTTP/1.1 200") {
+        if !resp.starts_with("HTTP/1.1 100")
+            && !resp.starts_with("HTTP/1.0 200")
+            && !resp.starts_with("HTTP/1.1 200")
+        {
             return Err(format!(
                 "Icecast rejected mount {}: {}",
                 mount,

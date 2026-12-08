@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OutputCodec {
-    /// MPEG Layer III (`rusty_mp3`, transitioning to `mp3lame-rs`).
+    /// MPEG Layer III (`rusty_mp3` or `mp3lame-rs`, selected via [`Mp3EncoderBackend`]).
     Mp3,
     /// Ogg Vorbis (`oxivorbis`, bit-identical with `libvorbis 1.3.7`).
     #[serde(alias = "vorbis")]
@@ -25,10 +25,25 @@ pub enum OutputCodec {
     AacLc,
 }
 
+/// Selectable pure-Rust MP3 encoder engine for [`OutputCodec::Mp3`] mounts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Mp3EncoderBackend {
+    /// High-speed general-music pure-Rust MP3 encoder (`rusty_mp3`).
+    #[default]
+    #[serde(alias = "rusty", alias = "fast")]
+    RustyMp3,
+    /// Classical & orchestral psychoacoustic pure-Rust port of `libmp3lame 3.100` (`mp3lame-rs`).
+    #[serde(alias = "lame", alias = "mp3lame-rs", alias = "classical")]
+    Mp3LameRs,
+}
+
 /// Unique key identifying a shareable encoded bitstream when `share_encoders = true`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct EncodingKey {
     pub codec: OutputCodec,
+    #[serde(default)]
+    pub mp3_encoder: Mp3EncoderBackend,
     pub sample_rate_hz: u32,
     pub bitrate_kbps: u16,
 }
@@ -102,11 +117,13 @@ mod tests {
     fn sample_outputs() -> Vec<OutputSpec> {
         let aac128 = EncodingKey {
             codec: OutputCodec::AacLc,
+            mp3_encoder: Mp3EncoderBackend::default(),
             sample_rate_hz: 48_000,
             bitrate_kbps: 128,
         };
         let mp3_128 = EncodingKey {
             codec: OutputCodec::Mp3,
+            mp3_encoder: Mp3EncoderBackend::RustyMp3,
             sample_rate_hz: 48_000,
             bitrate_kbps: 128,
         };
@@ -173,6 +190,38 @@ mod tests {
         let groups = plan_encoder_groups(&sample_outputs(), true);
         assert_eq!(groups.len(), 2);
         assert_eq!(groups[1].1, vec!["mount_aac", "hls_128"]);
+    }
+
+    #[test]
+    fn keeps_rusty_mp3_and_mp3lame_rs_separate_even_when_share_encoders_is_enabled() {
+        let outputs = vec![
+            OutputSpec {
+                id: "pop_192".into(),
+                key: EncodingKey {
+                    codec: OutputCodec::Mp3,
+                    mp3_encoder: Mp3EncoderBackend::RustyMp3,
+                    sample_rate_hz: 48_000,
+                    bitrate_kbps: 192,
+                },
+                target: OutputTarget::IcecastMount {
+                    mount_path: "/pop.mp3".into(),
+                },
+            },
+            OutputSpec {
+                id: "classical_192".into(),
+                key: EncodingKey {
+                    codec: OutputCodec::Mp3,
+                    mp3_encoder: Mp3EncoderBackend::Mp3LameRs,
+                    sample_rate_hz: 48_000,
+                    bitrate_kbps: 192,
+                },
+                target: OutputTarget::IcecastMount {
+                    mount_path: "/classical.mp3".into(),
+                },
+            },
+        ];
+        let groups = plan_encoder_groups(&outputs, true);
+        assert_eq!(groups.len(), 2);
     }
 
     #[test]

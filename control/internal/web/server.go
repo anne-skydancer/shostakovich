@@ -450,6 +450,41 @@ func (s *Server) handleStationSubroutes(w http.ResponseWriter, r *http.Request) 
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		}
 
+	case "mounts":
+		switch r.Method {
+		case http.MethodGet:
+			st, err := s.store.GetStation(slug)
+			if err != nil {
+				writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+				return
+			}
+			writeJSON(w, http.StatusOK, st.Mounts)
+
+		case http.MethodPost:
+			var req state.MountConfig
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+				return
+			}
+			if !req.EnableAutoDJ {
+				// Default new UI/API mounts to AutoDJ enabled unless explicitly turned off via raw payload.
+				req.EnableAutoDJ = true
+			}
+			st, err := s.store.UpsertMount(slug, req)
+			if err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+				return
+			}
+			if err := MaterializeAndPushStation(s.store, *st, s.runtimeDir); err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+				return
+			}
+			writeJSON(w, http.StatusCreated, st.Mounts)
+
+		default:
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		}
+
 	case "dsp":
 		if r.Method != http.MethodPost {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -944,6 +979,11 @@ func RunEngineLibraryAnalysis(store *state.Store, st state.Station, runtimeDir, 
 // loopback icecast.xml, and updated stock nginx configuration into runtimeDir.
 func MaterializeStationArtifacts(store *state.Store, st state.Station, runtimeDir string) error {
 	stDir := filepath.Join(runtimeDir, "stations", st.Slug)
+	for _, sub := range []string{"icecast-logs", "icecast-web", "icecast-admin", "public", "hls"} {
+		if err := os.MkdirAll(filepath.Join(stDir, sub), 0o755); err != nil {
+			return fmt.Errorf("mkdir %s: %w", sub, err)
+		}
+	}
 	snap := store.BuildEngineSnapshot(st)
 	snapBytes, err := json.MarshalIndent(&snap, "", "  ")
 	if err != nil {

@@ -19,14 +19,30 @@ import (
 
 var safeHostRe = regexp.MustCompile(`^[a-zA-Z0-9.-]+$`)
 
-// RenderIcecastXML produces an isolated loopback-bound Icecast 2.5 configuration
+func detectIcecastAssetDirs(fallbackBase string) (webDir, adminDir string) {
+	for _, prefix := range []string{"/usr/local/share/icecast", "/usr/share/icecast2", "/usr/share/icecast"} {
+		w := prefix + "/web"
+		a := prefix + "/admin"
+		if stW, errW := os.Stat(w); errW == nil && stW.IsDir() {
+			if stA, errA := os.Stat(a); errA == nil && stA.IsDir() {
+				return w, a
+			}
+		}
+	}
+	return fallbackBase + "/icecast-web", fallbackBase + "/icecast-admin"
+}
+
+// RenderIcecastXML produces an isolated loopback-bound Icecast 2.4 / 2.5 configuration
 // for a single station. External reachability happens portlessly through nginx at
-// http(s)://<host>/<station>/stream/<mount>, with <trusted-ip>127.0.0.1</trusted-ip>
-// preserving real listener IPs from X-Forwarded-For.
+// http(s)://<host>/<station>/stream/<mount>.
 func RenderIcecastXML(st state.Station, publicHost, runtimeStationDir string) string {
 	var b bytes.Buffer
-	logDir := filepath.ToSlash(filepath.Join(runtimeStationDir, "icecast-logs"))
+	baseSlash := filepath.ToSlash(runtimeStationDir)
+	logDir := baseSlash + "/icecast-logs"
+	webDir, adminDir := detectIcecastAssetDirs(baseSlash)
+	pidFile := baseSlash + "/icecast.pid"
 
+	fmt.Fprintf(&b, "<?xml version=\"1.0\"?>\n")
 	fmt.Fprintf(&b, "<icecast>\n")
 	fmt.Fprintf(&b, "  <location>Shostakovich</location>\n")
 	fmt.Fprintf(&b, "  <admin>admin@%s</admin>\n", html.EscapeString(publicHost))
@@ -47,37 +63,40 @@ func RenderIcecastXML(st state.Station, publicHost, runtimeStationDir string) st
 	fmt.Fprintf(&b, "    <port>%d</port>\n", st.IcecastLoopbackPort)
 	fmt.Fprintf(&b, "    <bind-address>127.0.0.1</bind-address>\n")
 	fmt.Fprintf(&b, "  </listen-socket>\n")
-	fmt.Fprintf(&b, "  <http-headers>\n")
-	fmt.Fprintf(&b, "    <header name=\"Access-Control-Allow-Origin\" value=\"*\" />\n")
-	fmt.Fprintf(&b, "  </http-headers>\n")
 
 	for _, m := range st.Mounts {
-		pubVal := 0
-		if m.IsPublic {
-			pubVal = 1
-		}
 		fmt.Fprintf(&b, "  <mount type=\"normal\">\n")
 		fmt.Fprintf(&b, "    <mount-name>%s</mount-name>\n", html.EscapeString(m.MountPath))
 		fmt.Fprintf(&b, "    <stream-name>%s</stream-name>\n", html.EscapeString(st.Name+" - "+m.DisplayName))
-		fmt.Fprintf(&b, "    <public>%d</public>\n", pubVal)
 		fmt.Fprintf(&b, "  </mount>\n")
 	}
 
 	fmt.Fprintf(&b, "  <paths>\n")
+	fmt.Fprintf(&b, "    <basedir>%s</basedir>\n", html.EscapeString(baseSlash))
 	fmt.Fprintf(&b, "    <logdir>%s</logdir>\n", html.EscapeString(logDir))
-	fmt.Fprintf(&b, "    <x-forwarded-for>127.0.0.1</x-forwarded-for>\n")
+	fmt.Fprintf(&b, "    <webroot>%s</webroot>\n", html.EscapeString(webDir))
+	fmt.Fprintf(&b, "    <adminroot>%s</adminroot>\n", html.EscapeString(adminDir))
+	fmt.Fprintf(&b, "    <pidfile>%s</pidfile>\n", html.EscapeString(pidFile))
 	fmt.Fprintf(&b, "  </paths>\n")
+	fmt.Fprintf(&b, "  <logging>\n")
+	fmt.Fprintf(&b, "    <accesslog>access.log</accesslog>\n")
+	fmt.Fprintf(&b, "    <errorlog>error.log</errorlog>\n")
+	fmt.Fprintf(&b, "    <loglevel>2</loglevel>\n")
+	fmt.Fprintf(&b, "  </logging>\n")
 	fmt.Fprintf(&b, "</icecast>\n")
 	return b.String()
 }
 
 type NginxPlatformInput struct {
-	PublicHost      string
-	TLSCertPath     string // Optional; when empty, only HTTP :80 listener is emitted (e.g. LAN/behind outer proxy)
-	TLSKeyPath      string
-	RuntimeDir      string
-	ControlLoopback string
-	Stations        []state.Station
+	PublicHost         string
+	TLSCertPath        string // Optional; when empty, only HTTP listener is emitted (e.g. LAN/behind outer proxy)
+	TLSKeyPath         string
+	RuntimeDir         string
+	ControlLoopback    string
+	HTTPListenPort     int  // Defaults to 80
+	HTTPSListenPort    int  // Defaults to 443
+	ListenLoopbackOnly bool // When true, binds 127.0.0.1:<port> only (used by unprivileged jail qualification)
+	Stations           []state.Station
 }
 
 var nginxConfTmpl = template.Must(template.New("nginx").Parse(`# SPDX-License-Identifier: GPL-3.0-only
@@ -86,9 +105,18 @@ var nginxConfTmpl = template.Must(template.New("nginx").Parse(`# SPDX-License-Id
 #   http://{{.PublicHost}}/<station>/stream/<mount>
 #   https://{{.PublicHost}}/<station>/stream/<mount>
 
+map $http_upgrade $shostakovich_connection_upgrade {
+    default upgrade;
+    ''      close;
+}
+
 server {
-    listen 80;
-    listen [::]:80;
+{{- if .ListenLoopbackOnly }}
+    listen 127.0.0.1:{{.HTTPListenPort}};
+{{- else }}
+    listen {{.HTTPListenPort}};
+    listen [::]:{{.HTTPListenPort}};
+{{- end }}
     server_name {{.PublicHost}};
 {{- range .Stations }}
 
@@ -110,6 +138,7 @@ server {
         proxy_pass_header icy-name;
         proxy_pass_header icy-genre;
         proxy_pass_header icy-br;
+        add_header Access-Control-Allow-Origin "*";
     }
 
     location /{{.Slug}}/hls/ {
@@ -149,14 +178,20 @@ server {
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $shostakovich_connection_upgrade;
     }
 {{- end }}
 }
 {{- if and .TLSCertPath .TLSKeyPath }}
 
 server {
-    listen 443 ssl;
-    listen [::]:443 ssl;
+{{- if .ListenLoopbackOnly }}
+    listen 127.0.0.1:{{.HTTPSListenPort}} ssl;
+{{- else }}
+    listen {{.HTTPSListenPort}} ssl;
+    listen [::]:{{.HTTPSListenPort}} ssl;
+{{- end }}
     http2 on;
     server_name {{.PublicHost}};
 
@@ -181,6 +216,7 @@ server {
         proxy_pass_header icy-name;
         proxy_pass_header icy-genre;
         proxy_pass_header icy-br;
+        add_header Access-Control-Allow-Origin "*";
     }
 
     location /{{.Slug}}/hls/ {
@@ -216,7 +252,7 @@ server {
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
         proxy_set_header Upgrade $http_upgrade;
-        proxy_set_header Connection "upgrade";
+        proxy_set_header Connection $shostakovich_connection_upgrade;
     }
 }
 {{- end }}
@@ -230,6 +266,12 @@ func RenderNginxConfig(in NginxPlatformInput) (string, error) {
 	}
 	if in.ControlLoopback == "" {
 		in.ControlLoopback = "127.0.0.1:9080"
+	}
+	if in.HTTPListenPort <= 0 {
+		in.HTTPListenPort = 80
+	}
+	if in.HTTPSListenPort <= 0 {
+		in.HTTPSListenPort = 443
 	}
 	in.RuntimeDir = filepath.ToSlash(in.RuntimeDir)
 	for i := range in.Stations {

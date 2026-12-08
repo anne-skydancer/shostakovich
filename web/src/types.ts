@@ -55,6 +55,7 @@ export interface MountConfig {
   mount_path: string;
   display_name: string;
   format: "mp3" | "ogg_vorbis" | "aac_lc";
+  mp3_encoder?: "rusty_mp3" | "mp3lame_rs";
   bitrate_kbps: number;
   is_default: boolean;
   is_public: boolean;

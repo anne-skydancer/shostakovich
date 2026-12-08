@@ -19,11 +19,11 @@ use livedj::{LiveDjBridge, LiveDjCrossfader, spawn_loopback_dj_listener};
 use waveform::compute_file_waveform;
 use shostakovich_codecs::decoder::decode_file_to_48k_stereo;
 use shostakovich_codecs::encoders::{
-    HlsVariantPackager, OxiVorbisStreamEncoder, RustyMp3StreamEncoder,
-    encode_aac_adts_chunk_via_ffmpeg, write_hls_master_playlist,
+    FfmpegAacAdtsStreamEncoder, HlsVariantPackager, OxiVorbisStreamEncoder,
+    new_mp3_stream_encoder, write_hls_master_playlist,
 };
 use shostakovich_codecs::icecast::{IcecastMountConfig, IcecastSourceClient};
-use shostakovich_codecs::{AudioEncoder, OutputCodec};
+use shostakovich_codecs::{AudioEncoder, Mp3EncoderBackend, OutputCodec};
 use shostakovich_dsp::processor::{BroadcastDspConfig, BroadcastProcessor};
 use shostakovich_dsp::{
     DspPreset, ENGINE_CHANNELS, ENGINE_SAMPLE_RATE_HZ, RENDER_QUANTUM_FRAMES, TrackEligibility,
@@ -204,6 +204,7 @@ fn output_topology_changed(old: &StationSnapshot, new: &StationSnapshot) -> bool
 
 struct EncoderSlot {
     codec: OutputCodec,
+    mp3_encoder: Mp3EncoderBackend,
     bitrate_kbps: u16,
     encoder: Option<Box<dyn AudioEncoder>>,
     encoded_packet: Vec<u8>,
@@ -228,10 +229,17 @@ impl OutputGraph {
         let mut mounts: Vec<MountConsumer> = Vec::new();
 
         for m in snap.mounts.iter().filter(|m| m.enable_autodj) {
+            let effective_mp3_enc = if m.format == OutputCodec::Mp3 {
+                m.mp3_encoder
+            } else {
+                Mp3EncoderBackend::default()
+            };
             let slot_idx = if snap.share_encoders {
-                encoder_slots
-                    .iter()
-                    .position(|s| s.codec == m.format && s.bitrate_kbps == m.bitrate_kbps)
+                encoder_slots.iter().position(|s| {
+                    s.codec == m.format
+                        && s.mp3_encoder == effective_mp3_enc
+                        && s.bitrate_kbps == m.bitrate_kbps
+                })
             } else {
                 None
             };
@@ -241,16 +249,19 @@ impl OutputGraph {
                 None => {
                     let encoder: Option<Box<dyn AudioEncoder>> = match m.format {
                         OutputCodec::Mp3 => {
-                            Some(Box::new(RustyMp3StreamEncoder::new(m.bitrate_kbps)))
+                            Some(new_mp3_stream_encoder(effective_mp3_enc, m.bitrate_kbps))
                         }
                         OutputCodec::OggVorbis => OxiVorbisStreamEncoder::new(m.bitrate_kbps)
                             .ok()
                             .map(|e| Box::new(e) as Box<dyn AudioEncoder>),
-                        OutputCodec::AacLc => None,
+                        OutputCodec::AacLc => FfmpegAacAdtsStreamEncoder::spawn(m.bitrate_kbps)
+                            .ok()
+                            .map(|e| Box::new(e) as Box<dyn AudioEncoder>),
                     };
                     let idx = encoder_slots.len();
                     encoder_slots.push(EncoderSlot {
                         codec: m.format,
+                        mp3_encoder: effective_mp3_enc,
                         bitrate_kbps: m.bitrate_kbps,
                         encoder,
                         encoded_packet: Vec::with_capacity(4096),
@@ -326,19 +337,8 @@ impl OutputGraph {
         // 1. Encode each unique EncoderSlot once per 24 ms quantum!
         for slot in &mut self.encoder_slots {
             slot.encoded_packet.clear();
-            match slot.codec {
-                OutputCodec::Mp3 | OutputCodec::OggVorbis => {
-                    if let Some(ref mut enc) = slot.encoder {
-                        let _ = enc.encode_interleaved_f32(pcm_48k_stereo, &mut slot.encoded_packet);
-                    }
-                }
-                OutputCodec::AacLc => {
-                    if let Ok(adts) =
-                        encode_aac_adts_chunk_via_ffmpeg(pcm_48k_stereo, slot.bitrate_kbps)
-                    {
-                        slot.encoded_packet.extend_from_slice(&adts);
-                    }
-                }
+            if let Some(ref mut enc) = slot.encoder {
+                let _ = enc.encode_interleaved_f32(pcm_48k_stereo, &mut slot.encoded_packet);
             }
         }
 
@@ -1073,6 +1073,7 @@ mod tests {
                 mount_path: "/main.mp3".into(),
                 display_name: "Main 128k".into(),
                 format: OutputCodec::Mp3,
+                mp3_encoder: Mp3EncoderBackend::RustyMp3,
                 bitrate_kbps: 128,
                 is_default: true,
                 is_public: false,
@@ -1082,6 +1083,17 @@ mod tests {
                 mount_path: "/relay.mp3".into(),
                 display_name: "Relay 128k".into(),
                 format: OutputCodec::Mp3,
+                mp3_encoder: Mp3EncoderBackend::RustyMp3,
+                bitrate_kbps: 128,
+                is_default: false,
+                is_public: false,
+                enable_autodj: true,
+            },
+            MountSnapshot {
+                mount_path: "/classical.mp3".into(),
+                display_name: "Classical 128k (mp3lame-rs)".into(),
+                format: OutputCodec::Mp3,
+                mp3_encoder: Mp3EncoderBackend::Mp3LameRs,
                 bitrate_kbps: 128,
                 is_default: false,
                 is_public: false,
@@ -1091,11 +1103,11 @@ mod tests {
 
         snap.share_encoders = false;
         let isolated = OutputGraph::build(&snap, &tmp_dir);
-        assert_eq!(isolated.unique_encoder_slot_count(), 2);
+        assert_eq!(isolated.unique_encoder_slot_count(), 3);
 
         snap.share_encoders = true;
         let shared = OutputGraph::build(&snap, &tmp_dir);
-        assert_eq!(shared.unique_encoder_slot_count(), 1);
+        assert_eq!(shared.unique_encoder_slot_count(), 2);
 
         let _ = fs::remove_dir_all(&tmp_dir);
     }

@@ -7,7 +7,7 @@
 //! and static [`NowPlayingStatus`] payload for `shostakovich-runner` ↔ `shostakovich-engine`.
 
 use serde::{Deserialize, Serialize};
-use shostakovich_codecs::OutputCodec;
+use shostakovich_codecs::{Mp3EncoderBackend, OutputCodec};
 use shostakovich_dsp::DspPreset;
 use shostakovich_dsp::processor::BroadcastDspConfig;
 use shostakovich_lua::LuaHookScript;
@@ -26,6 +26,8 @@ pub struct MountSnapshot {
     pub mount_path: String,
     pub display_name: String,
     pub format: OutputCodec,
+    #[serde(default)]
+    pub mp3_encoder: Mp3EncoderBackend,
     pub bitrate_kbps: u16,
     pub is_default: bool,
     pub is_public: bool,
@@ -492,6 +494,7 @@ mod tests {
                 mount_path: "/radio.mp3".into(),
                 display_name: "192k MP3".into(),
                 format: OutputCodec::Mp3,
+                mp3_encoder: Mp3EncoderBackend::Mp3LameRs,
                 bitrate_kbps: 192,
                 is_default: true,
                 is_public: true,

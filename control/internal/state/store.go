@@ -92,9 +92,10 @@ type MetadataServiceConfig struct {
 }
 
 type MountConfig struct {
-	MountPath    string `json:"mount_path"`   // e.g. "/radio.mp3"
-	DisplayName  string `json:"display_name"` // e.g. "192 kbps MP3"
-	Format       string `json:"format"`       // "mp3", "ogg_vorbis", "aac_lc"
+	MountPath    string `json:"mount_path"`              // e.g. "/radio.mp3"
+	DisplayName  string `json:"display_name"`            // e.g. "192 kbps MP3"
+	Format       string `json:"format"`                  // "mp3", "ogg_vorbis", "aac_lc"
+	MP3Encoder   string `json:"mp3_encoder,omitempty"`   // "rusty_mp3" (fast/general) or "mp3lame_rs" (classical/reference)
 	BitrateKbps  uint16 `json:"bitrate_kbps"`
 	IsDefault    bool   `json:"is_default"`
 	IsPublic     bool   `json:"is_public"`
@@ -843,8 +844,12 @@ func (s *Store) CreateStation(in CreateStationInput) (*Station, error) {
 	}
 
 	defaultMode := playlist.ModeTrackShuffle
+	defaultMP3Encoder := "rusty_mp3"
+	defaultMP3Label := "192 kbps MP3 (rusty_mp3)"
 	if preset == "classical" {
 		defaultMode = playlist.ModeAlbumShuffle
+		defaultMP3Encoder = "mp3lame_rs"
+		defaultMP3Label = "192 kbps MP3 (mp3lame-rs Classical)"
 	}
 
 	st := Station{
@@ -876,8 +881,9 @@ func (s *Store) CreateStation(in CreateStationInput) (*Station, error) {
 		Mounts: []MountConfig{
 			{
 				MountPath:    "/radio.mp3",
-				DisplayName:  "192 kbps MP3",
+				DisplayName:  defaultMP3Label,
 				Format:       "mp3",
+				MP3Encoder:   defaultMP3Encoder,
 				BitrateKbps:  192,
 				IsDefault:    true,
 				IsPublic:     false,
@@ -1487,6 +1493,122 @@ func (s *Store) findStationIndexLocked(slug string) int {
 	return -1
 }
 
+// NormalizeMP3Encoder canonicalizes MP3 encoder selection strings to "rusty_mp3" or "mp3lame_rs".
+func NormalizeMP3Encoder(enc string, dspPreset string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(enc)) {
+	case "":
+		if dspPreset == "classical" {
+			return "mp3lame_rs", nil
+		}
+		return "rusty_mp3", nil
+	case "rusty_mp3", "rusty", "fast":
+		return "rusty_mp3", nil
+	case "mp3lame_rs", "mp3lame-rs", "lame", "classical":
+		return "mp3lame_rs", nil
+	default:
+		return "", fmt.Errorf("state: unsupported mp3_encoder %q (expected rusty_mp3 or mp3lame_rs)", enc)
+	}
+}
+
+// SetStationLoopbackPorts overrides a station's loopback Icecast and Live DJ ports
+// (used by isolated qualification harnesses or operators re-allocating local ports).
+func (s *Store) SetStationLoopbackPorts(stationSlug string, icecastPort, djPort uint16) (*Station, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	stIdx := s.findStationIndexLocked(stationSlug)
+	if stIdx < 0 {
+		return nil, ErrStationNotFound
+	}
+	st := &s.data.Stations[stIdx].Station
+	if icecastPort >= 1024 {
+		st.IcecastLoopbackPort = icecastPort
+	}
+	if djPort >= 1024 {
+		st.DJLoopbackPort = djPort
+	}
+	if err := s.saveLocked(); err != nil {
+		return nil, err
+	}
+	stCopy := *st
+	return &stCopy, nil
+}
+
+// UpsertMount creates or updates an Icecast output mount on a station (including per-mount
+// MP3 encoder choice between `rusty_mp3` and `mp3lame_rs`).
+func (s *Store) UpsertMount(stationSlug string, m MountConfig) (*Station, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	stIdx := s.findStationIndexLocked(stationSlug)
+	if stIdx < 0 {
+		return nil, ErrStationNotFound
+	}
+	st := &s.data.Stations[stIdx].Station
+
+	m.MountPath = strings.TrimSpace(m.MountPath)
+	if m.MountPath == "" {
+		return nil, errors.New("state: mount_path is required (e.g. /radio.mp3)")
+	}
+	if !strings.HasPrefix(m.MountPath, "/") {
+		m.MountPath = "/" + m.MountPath
+	}
+
+	switch strings.ToLower(strings.TrimSpace(m.Format)) {
+	case "", "mp3":
+		m.Format = "mp3"
+		enc, err := NormalizeMP3Encoder(m.MP3Encoder, st.DSPPreset)
+		if err != nil {
+			return nil, err
+		}
+		m.MP3Encoder = enc
+	case "ogg_vorbis", "vorbis", "ogg":
+		m.Format = "ogg_vorbis"
+		m.MP3Encoder = ""
+	case "aac_lc", "aac":
+		m.Format = "aac_lc"
+		m.MP3Encoder = ""
+	default:
+		return nil, fmt.Errorf("state: unsupported mount format %q", m.Format)
+	}
+
+	if m.BitrateKbps < 32 || m.BitrateKbps > 320 {
+		m.BitrateKbps = 192
+	}
+	m.DisplayName = strings.TrimSpace(m.DisplayName)
+	if m.DisplayName == "" {
+		if m.Format == "mp3" {
+			m.DisplayName = fmt.Sprintf("%d kbps MP3 (%s)", m.BitrateKbps, m.MP3Encoder)
+		} else {
+			m.DisplayName = fmt.Sprintf("%d kbps %s", m.BitrateKbps, m.Format)
+		}
+	}
+
+	if m.IsDefault {
+		for i := range st.Mounts {
+			st.Mounts[i].IsDefault = false
+		}
+	}
+
+	replaced := false
+	for i := range st.Mounts {
+		if strings.EqualFold(st.Mounts[i].MountPath, m.MountPath) {
+			st.Mounts[i] = m
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		st.Mounts = append(st.Mounts, m)
+	}
+
+	if err := s.saveLocked(); err != nil {
+		return nil, err
+	}
+	stCopy := *st
+	return &stCopy, nil
+}
+
 // UpsertPlaylist creates or updates a Broadcast-Unit playlist (matched case-insensitively by Name or ID)
 // on the given station and persists platform state atomically.
 func (s *Store) UpsertPlaylist(stationSlug string, pl playlist.Playlist) (*playlist.Playlist, *Station, error) {
@@ -1692,6 +1814,18 @@ func (s *Store) BuildEngineSnapshotAt(st Station, now time.Time) EngineSnapshot 
 		djGrace = 3000
 	}
 
+	normalizedMounts := make([]MountConfig, len(st.Mounts))
+	copy(normalizedMounts, st.Mounts)
+	for i := range normalizedMounts {
+		if normalizedMounts[i].Format == "mp3" && normalizedMounts[i].MP3Encoder == "" {
+			if st.DSPPreset == "classical" {
+				normalizedMounts[i].MP3Encoder = "mp3lame_rs"
+			} else {
+				normalizedMounts[i].MP3Encoder = "rusty_mp3"
+			}
+		}
+	}
+
 	return EngineSnapshot{
 		StationSlug:           st.Slug,
 		StationName:           st.Name,
@@ -1711,7 +1845,7 @@ func (s *Store) BuildEngineSnapshotAt(st Station, now time.Time) EngineSnapshot 
 		RecordLiveDJ:          st.RecordLiveDJ,
 		RecordingsDir:         st.RecordingsDir,
 		LuaHooks:              st.LuaHooks,
-		Mounts:                st.Mounts,
+		Mounts:                normalizedMounts,
 		EnableHLS:             st.EnableHLS,
 		HLSSegmentLengthSec:   st.HLSSegmentLengthSec,
 		HLSSegmentsInPlaylist: st.HLSSegmentsInPlaylist,

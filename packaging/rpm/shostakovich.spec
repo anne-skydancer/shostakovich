@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: GPL-3.0-only
 Name:           shostakovich
-Version:        0.1.0~beta2
+Version:        0.1.0
 Release:        1%{?dist}
 Summary:        Native Rust, Go, and Lua 5.4 internet radio broadcasting platform
 License:        GPL-3.0-only
 URL:            https://github.com/anne-skydancer/shostakovich
-Source0:        %{url}/archive/refs/tags/v0.1.0-beta2.tar.gz
+Source0:        %{url}/archive/refs/tags/v0.1.0.tar.gz
 
 BuildRequires:  cargo
 BuildRequires:  rust
@@ -21,7 +21,7 @@ built for hardened Linux chroots (s6, dinit, OpenRC, systemd) and FreeBSD VNET
 jails without Docker.
 
 %prep
-%autosetup -n %{name}-0.1.0-beta2
+%autosetup -n %{name}-0.1.0
 
 %build
 cd engine && cargo build --release --offline --locked
@@ -50,6 +50,7 @@ install -Dm0644 packaging/dinit/shostakovich-control       %{buildroot}%{_datadi
 install -Dm0644 packaging/dinit/shostakovich-runner        %{buildroot}%{_datadir}/shostakovich/init/dinit/shostakovich-runner
 install -Dm0755 packaging/openrc/shostakovich-control.initd %{buildroot}%{_datadir}/shostakovich/init/openrc/shostakovich-control
 install -Dm0755 packaging/openrc/shostakovich-runner.initd  %{buildroot}%{_datadir}/shostakovich/init/openrc/shostakovich-runner
+install -Dm0755 packaging/chroot/linux-chroot-bootstrap.sh %{buildroot}%{_datadir}/shostakovich/chroot/linux-chroot-bootstrap.sh
 install -Dm0644 packaging/systemd/shostakovich-control.service %{buildroot}/usr/lib/systemd/system/shostakovich-control.service
 install -Dm0644 packaging/systemd/shostakovich-runner.service  %{buildroot}/usr/lib/systemd/system/shostakovich-runner.service
 
@@ -57,4 +58,5 @@ install -Dm0644 packaging/systemd/shostakovich-runner.service  %{buildroot}/usr/
 %license LICENSE
 %{_bindir}/shostakovich*
 %{_datadir}/shostakovich/init/*
+%{_datadir}/shostakovich/chroot/*
 /usr/lib/systemd/system/shostakovich-*.service

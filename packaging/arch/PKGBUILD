@@ -2,8 +2,8 @@
 # Maintainer: Anne Skydancer <anne@skydancerfamily.net>
 # Supports Arch Linux, Artix Linux (s6, dinit, OpenRC), and rolling distributions.
 pkgname=shostakovich
-pkgver=0.1.0beta2
-_tagver=0.1.0-beta2
+pkgver=0.1.0
+_tagver=0.1.0
 pkgrel=1
 pkgdesc="Native Rust, Go, and Lua 5.4 internet radio broadcasting platform (clean-room GPL-3.0)"
 arch=('x86_64' 'aarch64')
@@ -52,9 +52,11 @@ package() {
     install -Dm644 "packaging/systemd/shostakovich-control.service" "${pkgdir}/usr/lib/systemd/system/shostakovich-control.service"
     install -Dm644 "packaging/systemd/shostakovich-runner.service"  "${pkgdir}/usr/lib/systemd/system/shostakovich-runner.service"
 
+    install -Dm755 "packaging/chroot/linux-chroot-bootstrap.sh" "${pkgdir}/usr/share/shostakovich/chroot/linux-chroot-bootstrap.sh"
     install -Dm644 "control/migrations/0001_initial_schema.sql"           "${pkgdir}/usr/share/shostakovich/migrations/0001_initial_schema.sql"
     install -Dm644 "control/migrations/0002_broadcast_unit_playlists.sql" "${pkgdir}/usr/share/shostakovich/migrations/0002_broadcast_unit_playlists.sql"
     install -Dm644 "control/migrations/0003_unified_sftp_rbac_and_ops.sql" "${pkgdir}/usr/share/shostakovich/migrations/0003_unified_sftp_rbac_and_ops.sql"
     install -Dm644 "control/migrations/0004_pure_random_cues_podcasts_webdj.sql" "${pkgdir}/usr/share/shostakovich/migrations/0004_pure_random_cues_podcasts_webdj.sql"
+    install -Dm644 "control/migrations/0005_mp3_encoder_choice.sql"       "${pkgdir}/usr/share/shostakovich/migrations/0005_mp3_encoder_choice.sql"
     install -Dm644 "LICENSE"                                              "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
 }

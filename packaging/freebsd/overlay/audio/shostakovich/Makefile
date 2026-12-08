@@ -1,6 +1,6 @@
 PORTNAME=	shostakovich
 DISTVERSIONPREFIX=	v
-DISTVERSION=	0.1.0-beta2
+DISTVERSION=	0.1.0
 CATEGORIES=	audio www
 
 MAINTAINER=	anne@skydancerfamily.net
@@ -10,6 +10,8 @@ WWW=		https://github.com/anne-skydancer/shostakovich
 LICENSE=	GPLv3
 LICENSE_FILE=	${WRKSRC}/LICENSE
 
+BUILD_DEPENDS=	icecast:audio/icecast \
+		nginx:www/nginx
 RUN_DEPENDS=	icecast:audio/icecast \
 		nginx:www/nginx
 
@@ -71,6 +73,7 @@ do-test:
 		--offline \
 		${CARGO_TEST_ARGS}
 	cd ${WRKSRC}/control && ${SETENV} ${MAKE_ENV} ${GO_ENV} GO111MODULE=on \
+		SHOSTAKOVICH_ENGINE_BIN=${CARGO_TARGET_DIR}/release/shostakovich-engine \
 		${GO_CMD} test -v ${GO_TESTFLAGS} -mod=vendor ./...
 
 do-install:
@@ -86,6 +89,7 @@ do-install:
 		${STAGEDIR}${PREFIX}/bin/shostakovich
 	${MKDIR} ${STAGEDIR}${DATADIR}/migrations \
 		${STAGEDIR}${DATADIR}/nginx \
+		${STAGEDIR}${DATADIR}/freebsd \
 		${STAGEDIR}/var/db/shostakovich
 	${INSTALL_DATA} ${WRKSRC}/control/migrations/0001_initial_schema.sql \
 		${STAGEDIR}${DATADIR}/migrations/0001_initial_schema.sql
@@ -95,6 +99,10 @@ do-install:
 		${STAGEDIR}${DATADIR}/migrations/0003_unified_sftp_rbac_and_ops.sql
 	${INSTALL_DATA} ${WRKSRC}/control/migrations/0004_pure_random_cues_podcasts_webdj.sql \
 		${STAGEDIR}${DATADIR}/migrations/0004_pure_random_cues_podcasts_webdj.sql
+	${INSTALL_DATA} ${WRKSRC}/control/migrations/0005_mp3_encoder_choice.sql \
+		${STAGEDIR}${DATADIR}/migrations/0005_mp3_encoder_choice.sql
+	${INSTALL_SCRIPT} ${WRKSRC}/packaging/freebsd/vnet-jail-bootstrap.sh \
+		${STAGEDIR}${DATADIR}/freebsd/vnet-jail-bootstrap.sh
 	${INSTALL_DATA} ${WRKSRC}/packaging/nginx/station-vhost.conf.tmpl \
 		${STAGEDIR}${DATADIR}/nginx/station-vhost.conf.tmpl
 	${INSTALL_DATA} ${WRKSRC}/packaging/nginx/stream-dj-sni.conf.tmpl \

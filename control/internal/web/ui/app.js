@@ -65,6 +65,15 @@ const App = {
         publishForm: { recording_filename: "", title: "", description: "" },
       },
       queueForm: { artist_folder: "", album_folder: "", track_relative_path: "" },
+      mountForm: {
+        mount_path: "/radio.mp3",
+        display_name: "",
+        format: "mp3",
+        mp3_encoder: "mp3lame_rs",
+        bitrate_kbps: 192,
+        is_default: true,
+        is_public: false,
+      },
       djForm: { username: "", password: "", display_name: "" },
       luaForm: { slot: "main", is_enabled: true, script_source: "" },
       userForm: { email: "", display_name: "", password: "", is_platform_admin: false, can_use_sftp: false },
@@ -551,6 +560,30 @@ const App = {
       }
     }
 
+    async function saveMount() {
+      const st = currentStation.value;
+      if (!st) return;
+      try {
+        await api(`/api/v1/stations/${st.slug}/mounts`, {
+          method: "POST",
+          body: JSON.stringify({
+            mount_path: state.mountForm.mount_path,
+            display_name: state.mountForm.display_name,
+            format: state.mountForm.format,
+            mp3_encoder: state.mountForm.format === "mp3" ? state.mountForm.mp3_encoder : "",
+            bitrate_kbps: Number(state.mountForm.bitrate_kbps),
+            is_default: !!state.mountForm.is_default,
+            is_public: !!state.mountForm.is_public,
+            enable_autodj: true,
+          }),
+        });
+        notifyOk("Saved stream mount and encoder selection.");
+        await refreshAll();
+      } catch (e) {
+        notifyErr(e.message);
+      }
+    }
+
     async function savePodcastConfig() {
       const st = currentStation.value;
       if (!st) return;
@@ -598,6 +631,7 @@ const App = {
       toggleUserSFTP,
       createUser,
       saveDSP,
+      saveMount,
       saveDJ,
       saveLua,
       generateHostCommands,
@@ -881,6 +915,53 @@ const App = {
                 <label><input type="checkbox" v-model="currentStation.record_live_dj"> Record Live DJ broadcasts to MP3</label>
               </div>
               <button class="btn primary" @click="saveDSP(currentStation)">Apply Broadcast DSP Settings</button>
+            </div>
+
+            <div class="card">
+              <h3>Stream Mounts &amp; Pure-Rust MP3 Encoder Choice</h3>
+              <p class="muted">
+                Choose per MP3 mount between <code>mp3lame-rs</code> (LAME 3.100 psychoacoustic model — superior tonal clarity &amp; transient control for classical/opera)
+                and <code>rusty_mp3</code> (2x faster encode CPU — well-suited for general pop/rock/talk). Ogg Vorbis mounts use <code>oxivorbis</code> (<code>libvorbis 1.3.7</code>).
+              </p>
+              <table>
+                <thead><tr><th>Mount Path</th><th>Display Name</th><th>Codec / Encoder</th><th>Bitrate</th></tr></thead>
+                <tbody>
+                  <tr v-for="m in currentStation.mounts" :key="m.mount_path">
+                    <td><code>{{ m.mount_path }}</code> <span class="badge ok" v-if="m.is_default">default</span></td>
+                    <td>{{ m.display_name }}</td>
+                    <td>
+                      <code>{{ m.format }}</code>
+                      <span class="badge ok" v-if="m.format==='mp3' && m.mp3_encoder==='mp3lame_rs'">mp3lame-rs (Classical)</span>
+                      <span class="badge" v-else-if="m.format==='mp3'">rusty_mp3 (General/Fast)</span>
+                      <span class="badge ok" v-else-if="m.format==='ogg_vorbis'">oxivorbis</span>
+                    </td>
+                    <td>{{ m.bitrate_kbps }} kbps</td>
+                  </tr>
+                </tbody>
+              </table>
+              <div class="grid-3" style="margin-top:0.8rem">
+                <div><label>Mount Path</label><input type="text" v-model="state.mountForm.mount_path" placeholder="/classical.mp3"></div>
+                <div>
+                  <label>Codec</label>
+                  <select v-model="state.mountForm.format">
+                    <option value="mp3">MP3 (Pure Rust)</option>
+                    <option value="ogg_vorbis">Ogg Vorbis (oxivorbis)</option>
+                    <option value="aac_lc">AAC-LC (FFmpeg ADTS)</option>
+                  </select>
+                </div>
+                <div><label>Bitrate (kbps)</label><input type="number" v-model="state.mountForm.bitrate_kbps"></div>
+              </div>
+              <div class="grid-2">
+                <div v-if="state.mountForm.format==='mp3'">
+                  <label>MP3 Encoder Engine</label>
+                  <select v-model="state.mountForm.mp3_encoder">
+                    <option value="mp3lame_rs">mp3lame-rs — Classical &amp; Orchestral Reference (libmp3lame 3.100)</option>
+                    <option value="rusty_mp3">rusty_mp3 — Fast General Music</option>
+                  </select>
+                </div>
+                <div><label>Display Label (optional)</label><input type="text" v-model="state.mountForm.display_name" placeholder="192 kbps Classical MP3"></div>
+              </div>
+              <button class="btn primary" @click="saveMount">Add / Update Stream Mount</button>
             </div>
 
             <div class="card">

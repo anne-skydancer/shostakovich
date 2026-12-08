@@ -86,6 +86,8 @@ func (s *Supervisor) ReconcileOnce(parentCtx context.Context, spawnProcs bool) e
 		existing, ok := s.stations[slug]
 		if !ok {
 			_ = os.MkdirAll(filepath.Join(stDir, "icecast-logs"), 0o750)
+			_ = os.MkdirAll(filepath.Join(stDir, "icecast-web"), 0o755)
+			_ = os.MkdirAll(filepath.Join(stDir, "icecast-admin"), 0o755)
 			_ = os.MkdirAll(filepath.Join(stDir, "public"), 0o755)
 			_ = os.MkdirAll(filepath.Join(stDir, "hls"), 0o755)
 

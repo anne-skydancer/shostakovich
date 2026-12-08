@@ -18,6 +18,7 @@ import (
 	"github.com/anne-skydancer/shostakovich/control/internal/ops"
 	"github.com/anne-skydancer/shostakovich/control/internal/playlist"
 	"github.com/anne-skydancer/shostakovich/control/internal/podcast"
+	"github.com/anne-skydancer/shostakovich/control/internal/qualify"
 	"github.com/anne-skydancer/shostakovich/control/internal/runner"
 	"github.com/anne-skydancer/shostakovich/control/internal/state"
 	"github.com/anne-skydancer/shostakovich/control/internal/storage"
@@ -74,6 +75,9 @@ func main() {
 	case "dsp":
 		runDSPSubcommand(os.Args[2:])
 
+	case "mount":
+		runMountSubcommand(os.Args[2:])
+
 	case "dj":
 		runDJSubcommand(os.Args[2:])
 
@@ -112,6 +116,29 @@ func main() {
 
 	case "storage":
 		runStorageSubcommand(os.Args[2:])
+
+	case "qualify":
+		fs := flag.NewFlagSet("qualify", flag.ExitOnError)
+		engineBin := fs.String("engine-bin", "", "Optional path to shostakovich-engine")
+		icecastBin := fs.String("icecast-bin", "", "Optional path to icecast")
+		nginxBin := fs.String("nginx-bin", "", "Optional path to nginx")
+		_ = fs.Parse(os.Args[2:])
+
+		rep, err := qualify.Run(context.Background(), qualify.Options{
+			EngineBin:  *engineBin,
+			IcecastBin: *icecastBin,
+			NginxBin:   *nginxBin,
+		})
+		if err != nil {
+			fatal(err)
+		}
+		fmt.Printf("Shostakovich %s end-to-end live qualification PASSED (real_icecast=%v real_nginx=%v)\n",
+			version, rep.UsedRealIcecast, rep.UsedRealNginx)
+		for i, step := range rep.StepsCompleted {
+			fmt.Printf("  [%d/%d] %s\n", i+1, len(rep.StepsCompleted), step)
+		}
+		fmt.Printf("  Streamed: classical.mp3=%dB (mp3lame_rs), general.mp3=%dB (rusty_mp3), radio.ogg=%dB (oxivorbis), recording=%s\n",
+			rep.ClassicalMP3Bytes, rep.GeneralMP3Bytes, rep.OggVorbisBytes, rep.WebDJRecordedFile)
 
 	case "migrate":
 		fs := flag.NewFlagSet("migrate", flag.ExitOnError)
@@ -1040,6 +1067,75 @@ func runStorageSubcommand(args []string) {
 	}
 }
 
+func runMountSubcommand(args []string) {
+	if len(args) == 0 {
+		fmt.Println("Usage: shostakovich mount <list|set> [flags]")
+		os.Exit(1)
+	}
+	switch args[0] {
+	case "list":
+		fs := flag.NewFlagSet("mount list", flag.ExitOnError)
+		dataDir := fs.String("data-dir", "/var/db/shostakovich", "Data directory")
+		slug := fs.String("station", "", "Station slug")
+		_ = fs.Parse(args[1:])
+		store, err := state.Open(*dataDir, "localhost")
+		if err != nil {
+			fatal(err)
+		}
+		st, err := store.GetStation(*slug)
+		if err != nil {
+			fatal(err)
+		}
+		for _, m := range st.Mounts {
+			enc := m.MP3Encoder
+			if enc == "" && m.Format == "mp3" {
+				enc = "rusty_mp3"
+			}
+			fmt.Printf("%-16s format=%-10s mp3_encoder=%-10s bitrate=%3dk default=%v name=%q\n",
+				m.MountPath, m.Format, enc, m.BitrateKbps, m.IsDefault, m.DisplayName)
+		}
+
+	case "set":
+		fs := flag.NewFlagSet("mount set", flag.ExitOnError)
+		dataDir := fs.String("data-dir", "/var/db/shostakovich", "Data directory")
+		runtimeDir := fs.String("runtime-dir", "/var/run/shostakovich", "Runtime directory")
+		slug := fs.String("station", "", "Station slug")
+		mountPath := fs.String("path", "/radio.mp3", "Mount path (e.g. /radio.mp3 or /classical.mp3)")
+		displayName := fs.String("name", "", "Display label")
+		format := fs.String("format", "mp3", "Codec (mp3, ogg_vorbis, aac_lc)")
+		mp3Encoder := fs.String("mp3-encoder", "", "MP3 encoder engine (mp3lame_rs or rusty_mp3)")
+		bitrate := fs.Uint("bitrate", 192, "Bitrate in kbps")
+		isDefault := fs.Bool("default", false, "Set as default station mount")
+		isPublic := fs.Bool("public", false, "Publish in Icecast YP directory")
+		_ = fs.Parse(args[1:])
+
+		store, err := state.Open(*dataDir, "localhost")
+		if err != nil {
+			fatal(err)
+		}
+		st, err := store.UpsertMount(*slug, state.MountConfig{
+			MountPath:    *mountPath,
+			DisplayName:  *displayName,
+			Format:       *format,
+			MP3Encoder:   *mp3Encoder,
+			BitrateKbps:  uint16(*bitrate),
+			IsDefault:    *isDefault,
+			IsPublic:     *isPublic,
+			EnableAutoDJ: true,
+		})
+		if err != nil {
+			fatal(err)
+		}
+		_ = web.MaterializeAndPushStation(store, *st, *runtimeDir)
+		fmt.Printf("Saved mount %s on station %q (format=%s mp3_encoder=%s bitrate=%dk)\n",
+			*mountPath, st.Slug, *format, *mp3Encoder, *bitrate)
+
+	default:
+		fmt.Println("Usage: shostakovich mount <list|set> [flags]")
+		os.Exit(1)
+	}
+}
+
 func fatal(err error) {
 	fmt.Fprintf(os.Stderr, "shostakovich error: %v\n", err)
 	os.Exit(1)
@@ -1061,6 +1157,7 @@ func printUsage() {
 	fmt.Println("  queue skip-track  Skip current track (advances within active album)")
 	fmt.Println("  queue skip-album  Explicitly interrupt active album and advance to next Broadcast Unit")
 	fmt.Println("  dsp               Configure open broadcast DSP preset, encoder sharing, and DJ recording")
+	fmt.Println("  mount list|set    Manage stream mounts and per-mount MP3 encoder (mp3lame_rs vs rusty_mp3)")
 	fmt.Println("  dj list|add       Manage Live DJ streamer accounts (Icecast SOURCE / HTTP PUT)")
 	fmt.Println("  lua list|set      Manage sandboxed Lua 5.4 hook slots (top..bottom)")
 	fmt.Println("  cue set           Configure sample-accurate 48 kHz cue-in, cue-out, and crossfade")
@@ -1073,6 +1170,7 @@ func printUsage() {
 	fmt.Println("  backup            Create or verify a checksummed platform backup archive")
 	fmt.Println("  import-dry-run    Dry-run station JSON migration & Liquidsoap->Lua cookbook")
 	fmt.Println("  migrate           Apply embedded PostgreSQL schema migrations")
+	fmt.Println("  qualify           Run end-to-end live multi-daemon & SFTP/WebDJ/Podcast qualification")
 	fmt.Println("  storage-example   Print sample FreeBSD ZFS off-jail preparation commands")
 	fmt.Println("  version           Print version information")
 }
