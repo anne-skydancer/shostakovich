@@ -64,13 +64,6 @@ func RenderIcecastXML(st state.Station, publicHost, runtimeStationDir string) st
 	fmt.Fprintf(&b, "    <bind-address>127.0.0.1</bind-address>\n")
 	fmt.Fprintf(&b, "  </listen-socket>\n")
 
-	for _, m := range st.Mounts {
-		fmt.Fprintf(&b, "  <mount type=\"normal\">\n")
-		fmt.Fprintf(&b, "    <mount-name>%s</mount-name>\n", html.EscapeString(m.MountPath))
-		fmt.Fprintf(&b, "    <stream-name>%s</stream-name>\n", html.EscapeString(st.Name+" - "+m.DisplayName))
-		fmt.Fprintf(&b, "  </mount>\n")
-	}
-
 	fmt.Fprintf(&b, "  <paths>\n")
 	fmt.Fprintf(&b, "    <basedir>%s</basedir>\n", html.EscapeString(baseSlash))
 	fmt.Fprintf(&b, "    <logdir>%s</logdir>\n", html.EscapeString(logDir))

@@ -427,11 +427,13 @@ func Run(parentCtx context.Context, opts Options) (*Report, error) {
 
 	// Launch real `shostakovich-engine` process!
 	snapPath := filepath.Join(stDir, "snapshot.json")
+	var engStderr bytes.Buffer
 	engCmd := exec.CommandContext(ctx, engineBin,
 		"--station", "verdi",
 		"--runtime-dir", runtimeDir,
 		"--snapshot", snapPath,
 	)
+	engCmd.Stderr = &engStderr
 	if err := engCmd.Start(); err != nil {
 		return nil, fmt.Errorf("start shostakovich-engine: %w", err)
 	}
@@ -442,10 +444,17 @@ func Run(parentCtx context.Context, opts Options) (*Report, error) {
 		}
 	}()
 
+	diagLogs := func() string {
+		iceErr, _ := os.ReadFile(filepath.Join(stDir, "icecast-logs", "error.log"))
+		ngxErr, _ := os.ReadFile(filepath.Join(workDir, "nginx-run", "error.log"))
+		return fmt.Sprintf("engine_stderr=%q icecast_err=%q nginx_err=%q",
+			engStderr.String(), string(iceErr), string(ngxErr))
+	}
+
 	// Stream live bytes through portless nginx URLs for all 3 mounts (`mp3lame_rs`, `rusty_mp3`, `oxivorbis`)!
 	classicalBytes, err := readLiveStreamChunk(ctx, edgeBaseURL+"/verdi/stream/classical.mp3", 4096)
 	if err != nil {
-		return nil, fmt.Errorf("stream /verdi/stream/classical.mp3 (mp3lame_rs): %w", err)
+		return nil, fmt.Errorf("stream /verdi/stream/classical.mp3 (mp3lame_rs): %w (%s)", err, diagLogs())
 	}
 	if !containsMP3Sync(classicalBytes) {
 		return nil, errors.New("classical.mp3 stream did not contain valid MPEG-1 Layer III sync frames")

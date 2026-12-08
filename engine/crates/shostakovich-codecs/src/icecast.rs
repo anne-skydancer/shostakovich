@@ -72,21 +72,21 @@ impl IcecastSourceClient {
             format!("/{}", self.cfg.mount_path)
         };
 
-        // Icecast 2.4+ / 2.5 standard HTTP/1.1 PUT source handshake with `Expect: 100-continue`
-        // (Icecast immediately replies `HTTP/1.1 100 Continue` before streaming audio begins;
-        // lightweight relays/sinks may also reply `HTTP/1.0 200 OK` or `HTTP/1.1 200 OK`).
+        // `SOURCE <mount> HTTP/1.0` is universally supported by Icecast 2.0, 2.3, 2.4, and 2.5:
+        // Icecast immediately replies `HTTP/1.0 200 OK\r\n\r\n` and reads continuous unframed
+        // audio packets until TCP EOF (avoiding Icecast 2.5's RFC 7230 `Content-Length: 0`
+        // behavior on unchunked HTTP/1.1 `PUT` requests).
         let req = format!(
-            "PUT {mount} HTTP/1.1\r\n\
+            "SOURCE {mount} HTTP/1.0\r\n\
              Host: {host}:{port}\r\n\
              Authorization: Basic {auth}\r\n\
              User-Agent: Shostakovich/0.1\r\n\
              Content-Type: {ctype}\r\n\
-             Expect: 100-continue\r\n\
-             Ice-Public: {pub_flag}\r\n\
-             Ice-Name: {name}\r\n\
-             Ice-Description: {desc}\r\n\
-             Ice-Genre: {genre}\r\n\
-             Ice-Audio-Info: bitrate={br};samplerate=48000;channels=2\r\n\r\n",
+             ice-public: {pub_flag}\r\n\
+             ice-name: {name}\r\n\
+             ice-description: {desc}\r\n\
+             ice-genre: {genre}\r\n\
+             ice-audio-info: ice-samplerate=48000;ice-bitrate={br};ice-channels=2\r\n\r\n",
             host = self.cfg.host,
             port = self.cfg.port,
             ctype = self.cfg.content_type(),
@@ -98,12 +98,12 @@ impl IcecastSourceClient {
         );
 
         tcp.write_all(req.as_bytes())
-            .map_err(|e| format!("write Icecast PUT handshake: {e}"))?;
+            .map_err(|e| format!("write Icecast SOURCE handshake: {e}"))?;
 
         let mut resp_buf = [0_u8; 512];
         let n = tcp
             .read(&mut resp_buf)
-            .map_err(|e| format!("read Icecast PUT response: {e}"))?;
+            .map_err(|e| format!("read Icecast SOURCE response: {e}"))?;
         let resp = String::from_utf8_lossy(&resp_buf[..n]);
         if !resp.starts_with("HTTP/1.1 100")
             && !resp.starts_with("HTTP/1.0 200")
