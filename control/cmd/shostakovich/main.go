@@ -17,6 +17,7 @@ import (
 	"github.com/anne-skydancer/shostakovich/control/internal/db"
 	"github.com/anne-skydancer/shostakovich/control/internal/ops"
 	"github.com/anne-skydancer/shostakovich/control/internal/playlist"
+	"github.com/anne-skydancer/shostakovich/control/internal/podcast"
 	"github.com/anne-skydancer/shostakovich/control/internal/runner"
 	"github.com/anne-skydancer/shostakovich/control/internal/state"
 	"github.com/anne-skydancer/shostakovich/control/internal/storage"
@@ -78,6 +79,12 @@ func main() {
 
 	case "lua":
 		runLuaSubcommand(os.Args[2:])
+
+	case "cue":
+		runCueSubcommand(os.Args[2:])
+
+	case "podcast":
+		runPodcastSubcommand(os.Args[2:])
 
 	case "user":
 		runUserSubcommand(os.Args[2:])
@@ -341,8 +348,8 @@ func runPlaylistSubcommand(args []string) {
 			fatal(err)
 		}
 		for _, pl := range st.Playlists {
-			fmt.Printf("#%d %-26s mode=%-16s prio=%-3d weight=%-3d pause=%dms schedules=%d\n",
-				pl.ID, pl.Name, pl.PlayMode, pl.Priority, pl.Weight, pl.InterAlbumPauseMs, len(pl.Schedules))
+			fmt.Printf("#%d %-26s mode=%-16s pure_random=%-5v prio=%-3d weight=%-3d pause=%dms schedules=%d\n",
+				pl.ID, pl.Name, pl.PlayMode, pl.PureRandom, pl.Priority, pl.Weight, pl.InterAlbumPauseMs, len(pl.Schedules))
 		}
 
 	case "create":
@@ -352,6 +359,7 @@ func runPlaylistSubcommand(args []string) {
 		slug := fs.String("station", "", "Station slug")
 		name := fs.String("name", "", "Playlist name")
 		mode := fs.String("mode", "album_shuffle", "Play mode (track_shuffle, album_shuffle, track_sequential, album_sequential)")
+		pureRandom := fs.Bool("pure-random", false, "Toggle memoryless 1/N pure random instead of deck-style shuffle")
 		priority := fs.Int("priority", 10, "Strict priority tier (1..100; highest active tier wins)")
 		weight := fs.Int("weight", 10, "Relative weight among equal-priority playlists (1..100)")
 		artistFolder := fs.String("artist", "", "Optional Artist folder scope (e.g. Verdi, Queen)")
@@ -406,6 +414,7 @@ func runPlaylistSubcommand(args []string) {
 			Name:                   *name,
 			IsEnabled:              true,
 			PlayMode:               playlist.PlayMode(*mode),
+			PureRandom:             *pureRandom,
 			Priority:               *priority,
 			Weight:                 *weight,
 			InterAlbumPauseMs:      uint32(*pauseMs),
@@ -658,6 +667,134 @@ func runLuaSubcommand(args []string) {
 
 	default:
 		fmt.Println("Usage: shostakovich lua <list|set> [flags]")
+		os.Exit(1)
+	}
+}
+
+func runCueSubcommand(args []string) {
+	if len(args) == 0 || args[0] != "set" {
+		fmt.Println("Usage: shostakovich cue set --station <slug> --track <rel_path> [--cue-in-sec 1.5] [--cue-out-sec 180.0] [--crossfade-ms 1500]")
+		os.Exit(1)
+	}
+	fs := flag.NewFlagSet("cue set", flag.ExitOnError)
+	dataDir := fs.String("data-dir", "/var/db/shostakovich", "Data directory")
+	runtimeDir := fs.String("runtime-dir", "/var/run/shostakovich", "Runtime directory")
+	slug := fs.String("station", "", "Station slug")
+	trackRel := fs.String("track", "", "Relative track path (e.g. Queen/Innuendo/01 - Innuendo.flac)")
+	cueInSec := fs.Float64("cue-in-sec", -1, "Sample-accurate cue-in in seconds")
+	cueOutSec := fs.Float64("cue-out-sec", -1, "Sample-accurate cue-out in seconds")
+	xfadeMs := fs.Int("crossfade-ms", -1, "Track-mode equal-power crossfade in ms (ignored inside Albums)")
+	_ = fs.Parse(args[1:])
+
+	var cueIn, cueOut *uint64
+	var xfade *uint32
+	if *cueInSec >= 0 {
+		v := uint64(*cueInSec * 48000.0)
+		cueIn = &v
+	}
+	if *cueOutSec > 0 {
+		v := uint64(*cueOutSec * 48000.0)
+		cueOut = &v
+	}
+	if *xfadeMs >= 0 {
+		v := uint32(*xfadeMs)
+		xfade = &v
+	}
+
+	store, err := state.Open(*dataDir, "localhost")
+	if err != nil {
+		fatal(err)
+	}
+	st, err := store.SetMediaCueOverlay(*slug, *trackRel, cueIn, cueOut, xfade)
+	if err != nil {
+		fatal(err)
+	}
+	if err := web.MaterializeAndPushStation(store, *st, *runtimeDir); err != nil {
+		fatal(err)
+	}
+	fmt.Printf("Saved sample-accurate cues on %s (%s).\n", *trackRel, st.Slug)
+}
+
+func runPodcastSubcommand(args []string) {
+	if len(args) == 0 {
+		fmt.Println("Usage: shostakovich podcast <list|config|publish> [flags]")
+		os.Exit(1)
+	}
+	switch args[0] {
+	case "list":
+		fs := flag.NewFlagSet("podcast list", flag.ExitOnError)
+		dataDir := fs.String("data-dir", "/var/db/shostakovich", "Data directory")
+		slug := fs.String("station", "", "Station slug")
+		_ = fs.Parse(args[1:])
+		store, err := state.Open(*dataDir, "localhost")
+		if err != nil {
+			fatal(err)
+		}
+		st, err := store.GetStation(*slug)
+		if err != nil {
+			fatal(err)
+		}
+		fmt.Printf("Podcast %q (enabled=%v) — http://%s/%s/podcast.xml (%d episodes)\n",
+			st.PodcastConfig.Title, st.PodcastConfig.IsEnabled, store.PublicHost(), st.Slug, len(st.PodcastEpisodes))
+		for _, ep := range st.PodcastEpisodes {
+			fmt.Printf("  - %s (%s, %d bytes)\n", ep.Title, ep.AudioFilename, ep.FileSizeBytes)
+		}
+
+	case "config":
+		fs := flag.NewFlagSet("podcast config", flag.ExitOnError)
+		dataDir := fs.String("data-dir", "/var/db/shostakovich", "Data directory")
+		runtimeDir := fs.String("runtime-dir", "/var/run/shostakovich", "Runtime directory")
+		slug := fs.String("station", "", "Station slug")
+		title := fs.String("title", "", "Podcast title")
+		desc := fs.String("description", "", "Podcast description")
+		author := fs.String("author", "", "Podcast author")
+		enabled := fs.Bool("enable", true, "Enable public RSS 2.0 feed")
+		_ = fs.Parse(args[1:])
+		store, err := state.Open(*dataDir, "localhost")
+		if err != nil {
+			fatal(err)
+		}
+		st, err := store.UpdatePodcastConfig(*slug, podcast.Config{
+			IsEnabled:   *enabled,
+			Title:       *title,
+			Description: *desc,
+			Author:      *author,
+			Language:    "en",
+			Category:    "Music",
+		})
+		if err != nil {
+			fatal(err)
+		}
+		if err := web.MaterializeStationArtifacts(store, *st, *runtimeDir); err != nil {
+			fatal(err)
+		}
+		fmt.Printf("Updated podcast RSS config on %s (enabled=%v).\n", st.Slug, st.PodcastConfig.IsEnabled)
+
+	case "publish":
+		fs := flag.NewFlagSet("podcast publish", flag.ExitOnError)
+		dataDir := fs.String("data-dir", "/var/db/shostakovich", "Data directory")
+		runtimeDir := fs.String("runtime-dir", "/var/run/shostakovich", "Runtime directory")
+		slug := fs.String("station", "", "Station slug")
+		recording := fs.String("recording", "", "Recorded MP3 filename in station RecordingsDir or PodcastsDir")
+		title := fs.String("title", "", "Episode title")
+		desc := fs.String("description", "", "Episode description")
+		_ = fs.Parse(args[1:])
+		store, err := state.Open(*dataDir, "localhost")
+		if err != nil {
+			fatal(err)
+		}
+		ep, st, err := store.PublishRecordingToPodcast(*slug, *recording, *title, *desc)
+		if err != nil {
+			fatal(err)
+		}
+		if err := web.MaterializeStationArtifacts(store, *st, *runtimeDir); err != nil {
+			fatal(err)
+		}
+		fmt.Printf("Published podcast episode %q -> http://%s/%s/podcast.xml\n",
+			ep.Title, store.PublicHost(), st.Slug)
+
+	default:
+		fmt.Println("Usage: shostakovich podcast <list|config|publish> [flags]")
 		os.Exit(1)
 	}
 }
@@ -926,6 +1063,8 @@ func printUsage() {
 	fmt.Println("  dsp               Configure open broadcast DSP preset, encoder sharing, and DJ recording")
 	fmt.Println("  dj list|add       Manage Live DJ streamer accounts (Icecast SOURCE / HTTP PUT)")
 	fmt.Println("  lua list|set      Manage sandboxed Lua 5.4 hook slots (top..bottom)")
+	fmt.Println("  cue set           Configure sample-accurate 48 kHz cue-in, cue-out, and crossfade")
+	fmt.Println("  podcast           Manage station RSS 2.0 podcast feed & publish recorded broadcasts")
 	fmt.Println("  user list|create|sftp Manage users and per-user SFTP file-operations toggle")
 	fmt.Println("  storage list      List named Storage Locations and mount-sentinel health")
 	fmt.Println("  storage create    Register and verify an in-jail, off-jail, SFTP, or WebDAV location")

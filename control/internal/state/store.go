@@ -28,6 +28,7 @@ import (
 
 	"github.com/anne-skydancer/shostakovich/control/internal/db"
 	"github.com/anne-skydancer/shostakovich/control/internal/playlist"
+	"github.com/anne-skydancer/shostakovich/control/internal/podcast"
 	"github.com/anne-skydancer/shostakovich/control/internal/sftpd"
 	"github.com/anne-skydancer/shostakovich/control/internal/storage"
 	"golang.org/x/crypto/ssh"
@@ -130,6 +131,9 @@ type MediaAnalysisEntry struct {
 	IsClipped           bool     `json:"is_clipped"`
 	IsEncrypted         bool     `json:"is_encrypted"`
 	ClippedPlayCount    uint16   `json:"clipped_play_count"`
+	CueInFrames48k      *uint64  `json:"cue_in_frames_48k,omitempty"`
+	CueOutFrames48k     *uint64  `json:"cue_out_frames_48k,omitempty"`
+	CrossfadeMs         *uint32  `json:"crossfade_ms,omitempty"`
 }
 
 type QueuedTrack struct {
@@ -184,6 +188,7 @@ type Station struct {
 	Timezone              string                        `json:"timezone"`
 	MediaDir              string                        `json:"media_dir"`
 	RecordingsDir         string                        `json:"recordings_dir"`
+	PodcastsDir           string                        `json:"podcasts_dir"`
 	IcecastLoopbackPort   uint16                        `json:"icecast_loopback_port"`
 	DJLoopbackPort        uint16                        `json:"dj_loopback_port"`
 	IcecastSourcePassword string                        `json:"-"`
@@ -203,6 +208,8 @@ type Station struct {
 	Mounts                []MountConfig                 `json:"mounts"`
 	HLSVariants           []HLSVariantConfig            `json:"hls_variants"`
 	Playlists             []playlist.Playlist           `json:"playlists"`
+	PodcastConfig         podcast.Config                `json:"podcast_config"`
+	PodcastEpisodes       []podcast.Episode             `json:"podcast_episodes,omitempty"`
 	PlayHistory           []playlist.PlayHistoryEntry   `json:"play_history,omitempty"`
 	CreatedAt             time.Time                     `json:"created_at"`
 }
@@ -264,6 +271,9 @@ func Open(dataDir string, defaultPublicHost string) (*Store, error) {
 			s.data.Stations[i].Station.IcecastSourcePassword = s.data.Stations[i].SourcePassword
 			s.data.Stations[i].Station.IcecastAdminPassword = s.data.Stations[i].AdminPassword
 			s.data.Stations[i].Station.DJAccounts = s.data.Stations[i].DJSecrets
+			if s.data.Stations[i].Station.PodcastsDir == "" {
+				s.data.Stations[i].Station.PodcastsDir = filepath.Join(s.dataDir, "locations", "default-podcasts", s.data.Stations[i].Station.Slug)
+			}
 		}
 		for i := range s.data.StorageLocations {
 			s.data.StorageLocations[i].StorageLocation.Remote = s.data.StorageLocations[i].RemoteSecrets
@@ -801,10 +811,15 @@ func (s *Store) CreateStation(in CreateStationInput) (*Station, error) {
 
 	mediaDir := filepath.Join(s.dataDir, "locations", "default-media", slug)
 	recDir := filepath.Join(s.dataDir, "locations", "default-recordings", slug)
-	for _, d := range []string{mediaDir, recDir} {
+	podDir := filepath.Join(s.dataDir, "locations", "default-podcasts", slug)
+	for _, d := range []string{mediaDir, recDir, podDir} {
 		if err := os.MkdirAll(d, 0o750); err != nil {
 			return nil, fmt.Errorf("mkdir station storage: %w", err)
 		}
+	}
+	webdjSecret, err := randomHex(16)
+	if err != nil {
+		return nil, err
 	}
 
 	preset := in.DSPPreset
@@ -841,6 +856,7 @@ func (s *Store) CreateStation(in CreateStationInput) (*Station, error) {
 		Timezone:              tz,
 		MediaDir:              mediaDir,
 		RecordingsDir:         recDir,
+		PodcastsDir:           podDir,
 		IcecastLoopbackPort:   icePort,
 		DJLoopbackPort:        djPort,
 		IcecastSourcePassword: srcPass,
@@ -850,6 +866,9 @@ func (s *Store) CreateStation(in CreateStationInput) (*Station, error) {
 		RecordLiveDJ:          false,
 		DJCrossfadeMs:         1200,
 		DJReconnectGraceMs:    3000,
+		DJAccounts: []DJAccount{
+			{Username: "__webdj__", Password: webdjSecret, DisplayName: "Studio WebDJ"},
+		},
 		EnableHLS:             in.EnableHLS,
 		HLSSegmentLengthSec:   4,
 		HLSSegmentsInPlaylist: 5,
@@ -878,13 +897,15 @@ func (s *Store) CreateStation(in CreateStationInput) (*Station, error) {
 		Playlists: []playlist.Playlist{
 			playlist.DefaultGeneralPlaylist(defaultMode),
 		},
-		CreatedAt: time.Now().UTC(),
+		PodcastConfig: podcast.DefaultConfig(name),
+		CreatedAt:     time.Now().UTC(),
 	}
 
 	s.data.Stations = append(s.data.Stations, persistedStation{
 		Station:        st,
 		SourcePassword: srcPass,
 		AdminPassword:  admPass,
+		DJSecrets:      st.DJAccounts,
 	})
 	if err := s.saveLocked(); err != nil {
 		return nil, err
@@ -1040,6 +1061,9 @@ func scanAndOverlayCatalog(st Station) playlist.LibraryCatalog {
 				trk.IsClipped = m.IsClipped
 				trk.IsEncrypted = trk.IsEncrypted || m.IsEncrypted
 				trk.ClippedPlayCount = m.ClippedPlayCount
+				trk.CueInFrames48k = m.CueInFrames48k
+				trk.CueOutFrames48k = m.CueOutFrames48k
+				trk.CrossfadeMs = m.CrossfadeMs
 				if cat.Albums[i].AlbumLUFS == nil && m.AlbumIntegratedLUFS != nil {
 					cat.Albums[i].AlbumLUFS = m.AlbumIntegratedLUFS
 				}
@@ -1097,15 +1121,18 @@ func (s *Store) UpsertDJAccount(stationSlug, username, password, displayName str
 	return &stCopy, nil
 }
 
-// ListDJAccountsRedacted returns a station's DJ streamer accounts with passwords stripped.
+// ListDJAccountsRedacted returns a station's external DJ streamer accounts with passwords stripped.
 func (s *Store) ListDJAccountsRedacted(stationSlug string) ([]DJAccount, error) {
 	st, err := s.GetStation(stationSlug)
 	if err != nil {
 		return nil, err
 	}
-	out := make([]DJAccount, len(st.DJAccounts))
-	for i, a := range st.DJAccounts {
-		out[i] = DJAccount{Username: a.Username, DisplayName: a.DisplayName}
+	var out []DJAccount
+	for _, a := range st.DJAccounts {
+		if a.Username == "__webdj__" {
+			continue
+		}
+		out = append(out, DJAccount{Username: a.Username, DisplayName: a.DisplayName})
 	}
 	return out, nil
 }
@@ -1221,6 +1248,9 @@ func (s *Store) ApplyLibraryAnalysisReport(stationSlug string, reportJSON []byte
 				IsClipped:           trk.IsClipped,
 				IsEncrypted:         trk.IsEncrypted,
 				ClippedPlayCount:    prev.ClippedPlayCount,
+				CueInFrames48k:      prev.CueInFrames48k,
+				CueOutFrames48k:     prev.CueOutFrames48k,
+				CrossfadeMs:         prev.CrossfadeMs,
 			}
 			tracksCount++
 			if trk.IsClipped {
@@ -1253,6 +1283,198 @@ func (s *Store) ListFlaggedAndQuarantinedMedia(stationSlug string) ([]MediaAnaly
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].RelativePath < out[j].RelativePath })
 	return out, nil
+}
+
+// SetMediaCueOverlay saves sample-accurate 48 kHz cue-in, cue-out, and track-mode crossfade
+// settings for a track without altering the underlying audio file on disk.
+func (s *Store) SetMediaCueOverlay(stationSlug, relativePath string, cueInFrames, cueOutFrames *uint64, crossfadeMs *uint32) (*Station, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	idx := s.findStationIndexLocked(stationSlug)
+	if idx < 0 {
+		return nil, ErrStationNotFound
+	}
+	cleanRel := strings.Trim(strings.ReplaceAll(relativePath, "\\", "/"), "/")
+	if cleanRel == "" {
+		return nil, errors.New("state: relative_path is required")
+	}
+	if cueInFrames != nil && cueOutFrames != nil && *cueOutFrames <= *cueInFrames {
+		return nil, errors.New("state: cue_out_frames_48k must be greater than cue_in_frames_48k")
+	}
+
+	st := &s.data.Stations[idx].Station
+	if st.MediaAnalysis == nil {
+		st.MediaAnalysis = make(map[string]MediaAnalysisEntry)
+	}
+	entry := st.MediaAnalysis[cleanRel]
+	entry.RelativePath = cleanRel
+	entry.CueInFrames48k = cueInFrames
+	entry.CueOutFrames48k = cueOutFrames
+	entry.CrossfadeMs = crossfadeMs
+	st.MediaAnalysis[cleanRel] = entry
+
+	if err := s.saveLocked(); err != nil {
+		return nil, err
+	}
+	stCopy := *st
+	return &stCopy, nil
+}
+
+// ResolveInternalWebDJCredentials returns (or auto-provisions) the loopback credential pair
+// used by the authenticated in-browser WebDJ WebSocket relay.
+func (s *Store) ResolveInternalWebDJCredentials(stationSlug string) (djPort uint16, username, password string, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	idx := s.findStationIndexLocked(stationSlug)
+	if idx < 0 {
+		return 0, "", "", ErrStationNotFound
+	}
+	ps := &s.data.Stations[idx]
+	for _, a := range ps.DJSecrets {
+		if a.Username == "__webdj__" && a.Password != "" {
+			return ps.Station.DJLoopbackPort, a.Username, a.Password, nil
+		}
+	}
+	sec, err := randomHex(16)
+	if err != nil {
+		return 0, "", "", err
+	}
+	acct := DJAccount{Username: "__webdj__", Password: sec, DisplayName: "Studio WebDJ"}
+	ps.DJSecrets = append(ps.DJSecrets, acct)
+	ps.Station.DJAccounts = ps.DJSecrets
+	_ = s.saveLocked()
+	return ps.Station.DJLoopbackPort, acct.Username, acct.Password, nil
+}
+
+// UpdatePodcastConfig updates a station's RSS 2.0 podcast feed configuration.
+func (s *Store) UpdatePodcastConfig(stationSlug string, cfg podcast.Config) (*Station, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	idx := s.findStationIndexLocked(stationSlug)
+	if idx < 0 {
+		return nil, ErrStationNotFound
+	}
+	st := &s.data.Stations[idx].Station
+	if strings.TrimSpace(cfg.Title) == "" {
+		cfg.Title = st.Name + " Broadcast Archive"
+	}
+	if strings.TrimSpace(cfg.Language) == "" {
+		cfg.Language = "en"
+	}
+	if strings.TrimSpace(cfg.Category) == "" {
+		cfg.Category = "Music"
+	}
+	st.PodcastConfig = cfg
+	if err := s.saveLocked(); err != nil {
+		return nil, err
+	}
+	stCopy := *st
+	return &stCopy, nil
+}
+
+// ListStationRecordings returns filenames inside the station's RecordingsDir (e.g. recorded Live DJ MP3s).
+func (s *Store) ListStationRecordings(stationSlug string) ([]string, error) {
+	st, err := s.GetStation(stationSlug)
+	if err != nil {
+		return nil, err
+	}
+	entries, err := os.ReadDir(st.RecordingsDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var out []string
+	for _, e := range entries {
+		if !e.IsDir() && !strings.HasPrefix(e.Name(), ".") {
+			out = append(out, e.Name())
+		}
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
+// PublishRecordingToPodcast copies a recorded broadcast from RecordingsDir (or accepts an
+// already-staged filename inside PodcastsDir) into PodcastsDir and appends a published RSS episode.
+func (s *Store) PublishRecordingToPodcast(stationSlug, recordingFilename, title, description string) (*podcast.Episode, *Station, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	idx := s.findStationIndexLocked(stationSlug)
+	if idx < 0 {
+		return nil, nil, ErrStationNotFound
+	}
+	st := &s.data.Stations[idx].Station
+	cleanName := filepath.Base(strings.TrimSpace(recordingFilename))
+	if cleanName == "." || cleanName == "" || strings.HasPrefix(cleanName, ".") {
+		return nil, nil, errors.New("state: valid audio filename required")
+	}
+	if st.PodcastsDir == "" {
+		st.PodcastsDir = filepath.Join(s.dataDir, "locations", "default-podcasts", st.Slug)
+	}
+	if err := os.MkdirAll(st.PodcastsDir, 0o750); err != nil {
+		return nil, nil, err
+	}
+
+	dstPath := filepath.Join(st.PodcastsDir, cleanName)
+	if _, err := os.Stat(dstPath); os.IsNotExist(err) {
+		srcPath := filepath.Join(st.RecordingsDir, cleanName)
+		inF, openErr := os.Open(srcPath)
+		if openErr != nil {
+			return nil, nil, fmt.Errorf("state: recording %q not found: %w", cleanName, openErr)
+		}
+		outF, createErr := os.OpenFile(dstPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+		if createErr != nil {
+			_ = inF.Close()
+			return nil, nil, createErr
+		}
+		_, copyErr := io.Copy(outF, inF)
+		_ = inF.Close()
+		_ = outF.Close()
+		if copyErr != nil {
+			return nil, nil, copyErr
+		}
+	}
+
+	info, err := os.Stat(dstPath)
+	if err != nil {
+		return nil, nil, err
+	}
+	guidHex, _ := randomHex(8)
+	if strings.TrimSpace(title) == "" {
+		title = strings.TrimSuffix(cleanName, filepath.Ext(cleanName))
+	}
+	mime := "audio/mpeg"
+	switch strings.ToLower(filepath.Ext(cleanName)) {
+	case ".ogg", ".opus":
+		mime = "audio/ogg"
+	case ".m4a", ".aac":
+		mime = "audio/mp4"
+	case ".flac":
+		mime = "audio/flac"
+	}
+
+	ep := podcast.Episode{
+		GUID:          st.Slug + "-" + guidHex,
+		Title:         strings.TrimSpace(title),
+		Description:   strings.TrimSpace(description),
+		AudioFilename: cleanName,
+		MIMEType:      mime,
+		FileSizeBytes: info.Size(),
+		PublishedAt:   time.Now().UTC(),
+	}
+	st.PodcastEpisodes = append(st.PodcastEpisodes, ep)
+	st.PodcastConfig.IsEnabled = true
+
+	if err := s.saveLocked(); err != nil {
+		return nil, nil, err
+	}
+	stCopy := *st
+	return &ep, &stCopy, nil
 }
 
 func (s *Store) findStationIndexLocked(slug string) int {

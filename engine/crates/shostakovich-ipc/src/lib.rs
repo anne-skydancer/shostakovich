@@ -59,6 +59,12 @@ pub struct QueuedTrack {
     pub is_clipped: bool,
     #[serde(default)]
     pub clipped_play_count: u16,
+    #[serde(default)]
+    pub cue_in_frames_48k: Option<u64>,
+    #[serde(default)]
+    pub cue_out_frames_48k: Option<u64>,
+    #[serde(default)]
+    pub crossfade_ms: Option<u32>,
 }
 
 const fn default_disc_no() -> u16 {

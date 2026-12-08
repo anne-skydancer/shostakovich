@@ -26,6 +26,7 @@ const App = {
       playlistForm: {
         name: "",
         play_mode: "album_shuffle",
+        pure_random: false,
         priority: 20,
         weight: 10,
         inter_album_pause_ms: 2500,
@@ -38,6 +39,30 @@ const App = {
         recurrence_kind: "",
         start_time_local: "",
         end_time_local: "",
+      },
+      cueEditor: {
+        open: false,
+        relative_path: "",
+        title: "",
+        waveform: null,
+        cue_in_sec: 0,
+        cue_out_sec: 0,
+        crossfade_ms: 0,
+      },
+      webdj: {
+        live: false,
+        showTitle: "Live Studio Broadcast",
+        peakLevel: 0,
+        _ws: null,
+        _ctx: null,
+        _stream: null,
+      },
+      podcastState: {
+        config: { is_enabled: false, title: "", description: "", author: "", language: "en", category: "Music" },
+        episodes: [],
+        recordings: [],
+        rss_url: "",
+        publishForm: { recording_filename: "", title: "", description: "" },
       },
       queueForm: { artist_folder: "", album_folder: "", track_relative_path: "" },
       djForm: { username: "", password: "", display_name: "" },
@@ -135,14 +160,22 @@ const App = {
 
     async function refreshStationDetails(slug) {
       if (!slug) return;
-      const [cat, quar, djs] = await Promise.all([
+      const [cat, quar, djs, pod, recs] = await Promise.all([
         api(`/api/v1/stations/${slug}/library`),
         api(`/api/v1/stations/${slug}/quarantined-media`),
         api(`/api/v1/stations/${slug}/djs`),
+        api(`/api/v1/stations/${slug}/podcast`),
+        api(`/api/v1/stations/${slug}/recordings`),
       ]);
       state.catalog = cat || { albums: [] };
       state.quarantined = quar || [];
       state.djs = djs || [];
+      if (pod) {
+        state.podcastState.config = pod.config || state.podcastState.config;
+        state.podcastState.episodes = pod.episodes || [];
+        state.podcastState.rss_url = pod.rss_url || "";
+      }
+      state.podcastState.recordings = recs || [];
     }
 
     async function login() {
@@ -200,6 +233,7 @@ const App = {
             name: state.playlistForm.name,
             is_enabled: true,
             play_mode: state.playlistForm.play_mode,
+            pure_random: !!state.playlistForm.pure_random,
             priority: Number(state.playlistForm.priority),
             weight: Number(state.playlistForm.weight),
             inter_album_pause_ms: Number(state.playlistForm.inter_album_pause_ms),
@@ -404,6 +438,150 @@ const App = {
       }
     }
 
+    async function openCueEditor(trk) {
+      const st = currentStation.value;
+      if (!st) return;
+      state.cueEditor.open = true;
+      state.cueEditor.relative_path = trk.relative_path;
+      state.cueEditor.title = trk.title;
+      state.cueEditor.waveform = null;
+      state.cueEditor.cue_in_sec = trk.cue_in_frames_48k ? Number((trk.cue_in_frames_48k / 48000).toFixed(2)) : 0;
+      state.cueEditor.cue_out_sec = trk.cue_out_frames_48k ? Number((trk.cue_out_frames_48k / 48000).toFixed(2)) : 0;
+      state.cueEditor.crossfade_ms = trk.crossfade_ms || 0;
+      try {
+        const wf = await api(`/api/v1/stations/${st.slug}/waveform?path=${encodeURIComponent(trk.relative_path)}`);
+        state.cueEditor.waveform = wf;
+        if (!state.cueEditor.cue_out_sec && wf.duration_seconds) {
+          state.cueEditor.cue_out_sec = Number(wf.duration_seconds.toFixed(2));
+        }
+      } catch (e) {
+        notifyErr(`Waveform preview unavailable (${e.message}); manual cue seconds still editable.`);
+      }
+    }
+
+    function applySuggestedSilenceTrim() {
+      const wf = state.cueEditor.waveform;
+      if (!wf) return;
+      state.cueEditor.cue_in_sec = Number((wf.suggested_cue_in_frames_48k / 48000).toFixed(3));
+      state.cueEditor.cue_out_sec = Number((wf.suggested_cue_out_frames_48k / 48000).toFixed(3));
+    }
+
+    async function saveTrackCues() {
+      const st = currentStation.value;
+      if (!st) return;
+      try {
+        const cueIn = state.cueEditor.cue_in_sec > 0 ? Math.round(Number(state.cueEditor.cue_in_sec) * 48000) : null;
+        const cueOut = state.cueEditor.cue_out_sec > 0 ? Math.round(Number(state.cueEditor.cue_out_sec) * 48000) : null;
+        const xfade = state.cueEditor.crossfade_ms > 0 ? Math.round(Number(state.cueEditor.crossfade_ms)) : null;
+        await api(`/api/v1/stations/${st.slug}/media-cues`, {
+          method: "POST",
+          body: JSON.stringify({
+            relative_path: state.cueEditor.relative_path,
+            cue_in_frames_48k: cueIn,
+            cue_out_frames_48k: cueOut,
+            crossfade_ms: xfade,
+          }),
+        });
+        state.cueEditor.open = false;
+        notifyOk("Saved sample-accurate cue points & crossfade.");
+        await refreshStationDetails(st.slug);
+      } catch (e) {
+        notifyErr(e.message);
+      }
+    }
+
+    async function toggleWebDJ() {
+      const st = currentStation.value;
+      if (!st) return;
+      if (state.webdj.live) {
+        state.webdj._ws?.close();
+        state.webdj._stream?.getTracks().forEach((t) => t.stop());
+        state.webdj._ctx?.close();
+        state.webdj.live = false;
+        state.webdj.peakLevel = 0;
+        notifyOk("WebDJ signed off cleanly; station crossfading back to scheduled rotation.");
+        return;
+      }
+      try {
+        const micStream = await navigator.mediaDevices.getUserMedia({
+          audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false, channelCount: 2 },
+        });
+        const audioCtx = new AudioContext({ sampleRate: 48000 });
+        const source = audioCtx.createMediaStreamSource(micStream);
+        const proc = audioCtx.createScriptProcessor(2048, 2, 2);
+
+        const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+        const wsURL = `${proto}//${window.location.host}/api/v1/stations/${st.slug}/webdj?title=${encodeURIComponent(state.webdj.showTitle)}`;
+        const ws = new WebSocket(wsURL);
+        ws.binaryType = "arraybuffer";
+
+        ws.onopen = () => {
+          state.webdj.live = true;
+          notifyOk("WebDJ ON AIR (48 kHz stereo PCM -> station broadcast DSP).");
+        };
+        ws.onclose = () => {
+          state.webdj.live = false;
+        };
+
+        proc.onaudioprocess = (ev) => {
+          if (ws.readyState !== WebSocket.OPEN) return;
+          const chL = ev.inputBuffer.getChannelData(0);
+          const chR = ev.inputBuffer.numberOfChannels > 1 ? ev.inputBuffer.getChannelData(1) : chL;
+          const pcm16 = new Int16Array(chL.length * 2);
+          let peak = 0;
+          for (let i = 0; i < chL.length; i++) {
+            const l = Math.max(-1, Math.min(1, chL[i]));
+            const r = Math.max(-1, Math.min(1, chR[i]));
+            const a = Math.max(Math.abs(l), Math.abs(r));
+            if (a > peak) peak = a;
+            pcm16[i * 2] = l < 0 ? l * 0x8000 : l * 0x7fff;
+            pcm16[i * 2 + 1] = r < 0 ? r * 0x8000 : r * 0x7fff;
+          }
+          state.webdj.peakLevel = Math.round(peak * 100);
+          ws.send(pcm16.buffer);
+        };
+
+        source.connect(proc);
+        proc.connect(audioCtx.destination);
+        state.webdj._ws = ws;
+        state.webdj._ctx = audioCtx;
+        state.webdj._stream = micStream;
+      } catch (e) {
+        notifyErr(`WebDJ microphone/socket error: ${e.message}`);
+      }
+    }
+
+    async function savePodcastConfig() {
+      const st = currentStation.value;
+      if (!st) return;
+      try {
+        await api(`/api/v1/stations/${st.slug}/podcast`, {
+          method: "POST",
+          body: JSON.stringify(state.podcastState.config),
+        });
+        notifyOk("Updated station RSS 2.0 podcast feed.");
+        await refreshStationDetails(st.slug);
+      } catch (e) {
+        notifyErr(e.message);
+      }
+    }
+
+    async function publishRecordingEpisode() {
+      const st = currentStation.value;
+      if (!st) return;
+      try {
+        await api(`/api/v1/stations/${st.slug}/podcast/episodes`, {
+          method: "POST",
+          body: JSON.stringify(state.podcastState.publishForm),
+        });
+        state.podcastState.publishForm = { recording_filename: "", title: "", description: "" };
+        notifyOk("Published episode to RSS 2.0 podcast feed.");
+        await refreshStationDetails(st.slug);
+      } catch (e) {
+        notifyErr(e.message);
+      }
+    }
+
     onMounted(bootstrap);
 
     return {
@@ -425,6 +603,12 @@ const App = {
       generateHostCommands,
       verifyMounts,
       updateMetadataSvc,
+      openCueEditor,
+      applySuggestedSilenceTrim,
+      saveTrackCues,
+      toggleWebDJ,
+      savePodcastConfig,
+      publishRecordingEpisode,
     };
   },
   template: `
@@ -459,8 +643,9 @@ const App = {
         <nav class="nav">
           <button :class="{active: state.activeTab==='stations'}" @click="state.activeTab='stations'">Stations & Streams</button>
           <button :class="{active: state.activeTab==='playlists'}" @click="state.activeTab='playlists'">Playlists & Album Shuffle</button>
-          <button :class="{active: state.activeTab==='media'}" @click="state.activeTab='media'">Media & Bulk SFTP</button>
-          <button :class="{active: state.activeTab==='dsp'}" @click="state.activeTab='dsp'">Broadcast DSP, DJ & Lua</button>
+          <button :class="{active: state.activeTab==='media'}" @click="state.activeTab='media'">Media, Cues & SFTP</button>
+          <button :class="{active: state.activeTab==='dsp'}" @click="state.activeTab='dsp'">DSP, WebDJ & Lua</button>
+          <button :class="{active: state.activeTab==='podcasts'}" @click="state.activeTab='podcasts'">Podcasts & Recordings</button>
           <button :class="{active: state.activeTab==='users'}" @click="state.activeTab='users'">Users & SFTP Toggle</button>
           <button :class="{active: state.activeTab==='storage'}" @click="state.activeTab='storage'">Storage & Host Mounts</button>
           <button :class="{active: state.activeTab==='metadata'}" @click="state.activeTab='metadata'">Metadata Services</button>
@@ -525,7 +710,11 @@ const App = {
                 <tbody>
                   <tr v-for="p in currentStation.playlists" :key="p.id">
                     <td><strong>{{ p.name }}</strong></td>
-                    <td><code>{{ p.play_mode }}</code></td>
+                    <td>
+                      <code>{{ p.play_mode }}</code>
+                      <span class="badge warn" v-if="p.pure_random">pure random</span>
+                      <span class="badge" v-else>deck shuffle</span>
+                    </td>
                     <td>{{ p.priority }}</td>
                     <td>{{ p.weight }}</td>
                     <td>{{ p.inter_album_pause_ms }} ms</td>
@@ -573,6 +762,12 @@ const App = {
                 <div><label>Start HH:MM (Station TZ)</label><input type="text" v-model="state.playlistForm.start_time_local" placeholder="18:00"></div>
                 <div><label>End HH:MM (Supports Overnight 22:00 -> 02:00)</label><input type="text" v-model="state.playlistForm.end_time_local" placeholder="22:00"></div>
               </div>
+              <div class="row" style="margin-bottom:0.8rem">
+                <label>
+                  <input type="checkbox" v-model="state.playlistForm.pure_random">
+                  <strong>Completely random</strong> (memoryless 1/N dice roll — ignore deck cycle &amp; anti-repeat cooldowns)
+                </label>
+              </div>
               <button class="btn primary" @click="savePlaylist">Save Playlist</button>
             </div>
           </section>
@@ -616,6 +811,33 @@ const App = {
               </table>
             </div>
 
+            <div class="card" v-if="state.cueEditor.open">
+              <div class="between">
+                <h3>Visual Waveform &amp; Sample-Accurate Cue Editor: {{ state.cueEditor.title }}</h3>
+                <button class="btn" @click="state.cueEditor.open=false">Close</button>
+              </div>
+              <div v-if="state.cueEditor.waveform" style="margin:0.8rem 0">
+                <svg viewBox="0 0 320 70" style="width:100%;height:96px;background:#0a0d12;border:1px solid var(--border);border-radius:6px">
+                  <rect v-for="(pk, idx) in state.cueEditor.waveform.peaks" :key="idx"
+                        :x="idx * (320 / state.cueEditor.waveform.peaks.length)"
+                        :y="35 - pk * 32"
+                        :width="Math.max(1.2, 320 / state.cueEditor.waveform.peaks.length - 0.5)"
+                        :height="Math.max(1, pk * 64)"
+                        fill="#d9a441" />
+                </svg>
+                <div class="between muted" style="margin-top:0.35rem">
+                  <span>Duration: {{ state.cueEditor.waveform.duration_seconds.toFixed(2) }}s ({{ state.cueEditor.waveform.duration_frames_48k }} frames @ 48 kHz)</span>
+                  <button class="btn" @click="applySuggestedSilenceTrim">Auto-Trim Leading/Trailing Silence (-54 dBFS)</button>
+                </div>
+              </div>
+              <div class="grid-3">
+                <div><label>Cue In (seconds)</label><input type="number" step="0.01" v-model="state.cueEditor.cue_in_sec"></div>
+                <div><label>Cue Out (seconds)</label><input type="number" step="0.01" v-model="state.cueEditor.cue_out_sec"></div>
+                <div><label>Track-Mode Crossfade (ms, ignored inside Albums)</label><input type="number" v-model="state.cueEditor.crossfade_ms"></div>
+              </div>
+              <button class="btn primary" @click="saveTrackCues">Save Sample-Accurate Cues</button>
+            </div>
+
             <div class="card">
               <h3>Scanned Hierarchy: Storage -> Artist -> Album Folder -> Multi-Disc Tracks ({{ state.catalog.albums.length }} albums)</h3>
               <div v-for="alb in state.catalog.albums" :key="alb.album_key" style="margin-bottom:1rem;padding-bottom:0.75rem;border-bottom:1px solid var(--border)">
@@ -627,10 +849,12 @@ const App = {
                   <button class="btn" @click="queueNextUnit(alb.artist_folder, alb.album_folder)">Queue Whole Album Next</button>
                 </div>
                 <ul class="muted" style="margin:0.4rem 0 0 1.2rem">
-                  <li v-for="t in alb.tracks" :key="t.media_id">
+                  <li v-for="t in alb.tracks" :key="t.media_id" style="margin-bottom:0.3rem">
                     <code>{{ t.disc_number }}.{{ String(t.track_number).padStart(2,'0') }}</code> {{ t.title }}
                     <span class="badge danger" v-if="t.is_encrypted">encrypted, cannot play</span>
                     <span class="badge warn" v-if="t.is_clipped">clipped ({{ t.clipped_play_count }}/2)</span>
+                    <span class="badge ok" v-if="t.cue_in_frames_48k || t.cue_out_frames_48k">cued</span>
+                    <button class="btn" style="padding:0.15rem 0.5rem;font-size:0.76rem;margin-left:0.4rem" @click="openCueEditor(t)">Waveform / Cues</button>
                   </li>
                 </ul>
               </div>
@@ -660,7 +884,25 @@ const App = {
             </div>
 
             <div class="card">
-              <h3>Live DJ Streamer Accounts (Icecast SOURCE & HTTP PUT)</h3>
+              <div class="between">
+                <div>
+                  <h3>In-Browser Studio WebDJ (48 kHz Stereo WebSocket Direct to Station DSP)</h3>
+                  <p class="muted">Broadcast live from your browser microphone with equal-power crossfade takeover and optional MP3 recording.</p>
+                </div>
+                <span class="badge ok" v-if="state.webdj.live">ON AIR &bull; Peak {{ state.webdj.peakLevel }}%</span>
+              </div>
+              <div class="grid-2">
+                <div><label>Live Program Title</label><input type="text" v-model="state.webdj.showTitle"></div>
+                <div class="row" style="padding-top:1.15rem">
+                  <button class="btn" :class="state.webdj.live ? 'danger' : 'primary'" @click="toggleWebDJ">
+                    {{ state.webdj.live ? 'Sign Off WebDJ' : 'Go Live from Browser (WebDJ)' }}
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div class="card">
+              <h3>Live DJ Streamer Accounts (Desktop Icecast SOURCE &amp; HTTP PUT)</h3>
               <div class="grid-3">
                 <div><label>Username</label><input type="text" v-model="state.djForm.username"></div>
                 <div><label>Password (min 8 chars)</label><input type="password" v-model="state.djForm.password"></div>
@@ -691,6 +933,55 @@ const App = {
               <label>Lua 5.4 Script (16 MiB cap, 250k instruction budget, os/io/package stripped)</label>
               <textarea v-model="state.luaForm.script_source" placeholder="shostakovich.on_metadata(function(t) return t end)"></textarea>
               <button class="btn primary" @click="saveLua">Validate in Staging VM & Save</button>
+            </div>
+          </section>
+
+          <!-- 4b. PODCASTS & RECORDED BROADCASTS RSS 2.0 -->
+          <section v-if="state.activeTab==='podcasts' && currentStation">
+            <div class="card">
+              <div class="between">
+                <h2>Station Podcast &amp; Recorded-Broadcast RSS 2.0 Feed</h2>
+                <a v-if="state.podcastState.rss_url" class="btn" :href="'/' + currentStation.slug + '/podcast.xml'" target="_blank">Open RSS 2.0 XML</a>
+              </div>
+              <p class="muted">Pure audio syndication served statically by stock <code>nginx</code> at <code>/{{ currentStation.slug }}/podcast.xml</code>.</p>
+              <div class="grid-2">
+                <div><label>Podcast Title</label><input type="text" v-model="state.podcastState.config.title"></div>
+                <div><label>Author / Presenter</label><input type="text" v-model="state.podcastState.config.author"></div>
+              </div>
+              <label>Description</label>
+              <input type="text" v-model="state.podcastState.config.description">
+              <div class="row" style="margin-bottom:0.8rem">
+                <label><input type="checkbox" v-model="state.podcastState.config.is_enabled"> Enable public RSS 2.0 feed</label>
+              </div>
+              <button class="btn primary" @click="savePodcastConfig">Save Podcast Feed Settings</button>
+            </div>
+
+            <div class="card">
+              <h3>Publish Recorded Live Broadcast or Staged Episode</h3>
+              <div class="grid-3">
+                <div>
+                  <label>Recorded Broadcast File</label>
+                  <input type="text" v-model="state.podcastState.publishForm.recording_filename" list="rec-files" placeholder="live-1796700000-anne.mp3">
+                  <datalist id="rec-files">
+                    <option v-for="r in state.podcastState.recordings" :key="r" :value="r"></option>
+                  </datalist>
+                </div>
+                <div><label>Episode Title</label><input type="text" v-model="state.podcastState.publishForm.title"></div>
+                <div><label>Notes</label><input type="text" v-model="state.podcastState.publishForm.description"></div>
+              </div>
+              <button class="btn primary" @click="publishRecordingEpisode">Publish Episode to RSS</button>
+
+              <table v-if="state.podcastState.episodes.length" style="margin-top:1rem">
+                <thead><tr><th>Title</th><th>Audio File</th><th>Size</th><th>Published</th></tr></thead>
+                <tbody>
+                  <tr v-for="ep in state.podcastState.episodes" :key="ep.guid">
+                    <td><strong>{{ ep.title }}</strong></td>
+                    <td><code>{{ ep.audio_filename }}</code></td>
+                    <td>{{ Math.round(ep.file_size_bytes / 1024) }} KiB</td>
+                    <td>{{ ep.published_at }}</td>
+                  </tr>
+                </tbody>
+              </table>
             </div>
           </section>
 

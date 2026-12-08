@@ -124,6 +124,17 @@ server {
         add_header Cache-Control "public, max-age=2";
         add_header Access-Control-Allow-Origin "*";
     }
+
+    location = /{{.Slug}}/podcast.xml {
+        default_type application/rss+xml;
+        alias {{$.RuntimeDir}}/stations/{{.Slug}}/public/podcast.xml;
+        add_header Cache-Control "public, max-age=60";
+    }
+
+    location /{{.Slug}}/podcasts/ {
+        alias {{.PodcastsDir}}/;
+        sendfile on;
+    }
 {{- end }}
 
 {{- if and .TLSCertPath .TLSKeyPath }}
@@ -184,6 +195,17 @@ server {
         add_header Cache-Control "public, max-age=2";
         add_header Access-Control-Allow-Origin "*";
     }
+
+    location = /{{.Slug}}/podcast.xml {
+        default_type application/rss+xml;
+        alias {{$.RuntimeDir}}/stations/{{.Slug}}/public/podcast.xml;
+        add_header Cache-Control "public, max-age=60";
+    }
+
+    location /{{.Slug}}/podcasts/ {
+        alias {{.PodcastsDir}}/;
+        sendfile on;
+    }
 {{- end }}
 
     location / {
@@ -210,6 +232,9 @@ func RenderNginxConfig(in NginxPlatformInput) (string, error) {
 		in.ControlLoopback = "127.0.0.1:9080"
 	}
 	in.RuntimeDir = filepath.ToSlash(in.RuntimeDir)
+	for i := range in.Stations {
+		in.Stations[i].PodcastsDir = filepath.ToSlash(in.Stations[i].PodcastsDir)
+	}
 
 	var b bytes.Buffer
 	if err := nginxConfTmpl.Execute(&b, in); err != nil {

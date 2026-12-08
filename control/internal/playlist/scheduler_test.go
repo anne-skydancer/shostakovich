@@ -232,3 +232,37 @@ func TestScheduleRecurrenceOvernightBiweeklyAndMonthlyNthWeekday(t *testing.T) {
 		t.Fatal("biweekly Monday recurrence failed across weeks 0, 1, 2")
 	}
 }
+
+func TestPureRandomToggleEnablesMemorylessDiceRollAcrossTracks(t *testing.T) {
+	cat := sampleClassicalAndRockCatalog()
+	pure := Playlist{
+		ID:                     50,
+		Name:                   "Completely Random All Storage",
+		IsEnabled:              true,
+		PlayMode:               ModeTrackShuffle,
+		PureRandom:             true,
+		Priority:               10,
+		Weight:                 10,
+		AvoidSameTrackMinutes:  9999, // Must be bypassed when PureRandom is toggled ON!
+		AvoidSameArtistMinutes: 9999,
+	}
+
+	now := time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
+	rng := rand.New(rand.NewSource(7))
+	// Plan 30 draws across a 10-track catalog: memoryless 1/10 dice rolls MUST allow natural repeats!
+	units := PlanBroadcastUnits(cat, []Playlist{pure}, nil, now, "UTC", 30, rng)
+	if len(units) != 30 {
+		t.Fatalf("expected 30 planned units, got %d", len(units))
+	}
+	seen := make(map[string]int)
+	repeatsFound := false
+	for _, u := range units {
+		seen[u.UnitID]++
+		if seen[u.UnitID] > 1 {
+			repeatsFound = true
+		}
+	}
+	if !repeatsFound {
+		t.Fatal("expected memoryless PureRandom draws to produce natural repeats across 30 picks of 10 tracks")
+	}
+}

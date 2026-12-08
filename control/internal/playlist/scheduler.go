@@ -64,7 +64,10 @@ type Playlist struct {
 	JingleEveryNUnits          int             `json:"jingle_every_n_units,omitempty"`
 	InterAlbumPauseMs          uint32          `json:"inter_album_pause_ms"`
 	AllowMidAlbumIntermissions bool            `json:"allow_mid_album_intermissions"`
-	AvoidSameTrackMinutes      int             `json:"avoid_same_track_minutes"`
+	// PureRandom switches track_shuffle / album_shuffle from deck-style cycle shuffle
+	// to a completely memoryless 1/N uniform dice roll on every selection.
+	PureRandom             bool            `json:"pure_random"`
+	AvoidSameTrackMinutes  int             `json:"avoid_same_track_minutes"`
 	AvoidSameAlbumMinutes      int             `json:"avoid_same_album_minutes"`
 	AvoidSameArtistMinutes     int             `json:"avoid_same_artist_minutes"`
 	AvoidSameComposer          bool            `json:"avoid_same_composer"`
@@ -97,6 +100,9 @@ type PlannedTrack struct {
 	IsEncrypted      bool     `json:"is_encrypted"`
 	IsClipped        bool     `json:"is_clipped"`
 	ClippedPlayCount uint16   `json:"clipped_play_count"`
+	CueInFrames48k   *uint64  `json:"cue_in_frames_48k,omitempty"`
+	CueOutFrames48k  *uint64  `json:"cue_out_frames_48k,omitempty"`
+	CrossfadeMs      *uint32  `json:"crossfade_ms,omitempty"`
 }
 
 // PlannedUnit is an indivisible Broadcast Unit (1 track in Track modes; an entire
@@ -606,6 +612,9 @@ func toPlannedTrack(t TrackEntry, fallbackAlbumLUFS *float32) PlannedTrack {
 		IsEncrypted:      t.IsEncrypted,
 		IsClipped:        t.IsClipped,
 		ClippedPlayCount: t.ClippedPlayCount,
+		CueInFrames48k:   t.CueInFrames48k,
+		CueOutFrames48k:  t.CueOutFrames48k,
+		CrossfadeMs:      t.CrossfadeMs,
 	}
 }
 
@@ -626,6 +635,9 @@ func pickAlbumWithAntiRepeat(
 ) AlbumFolder {
 	if len(albums) == 1 {
 		return albums[0]
+	}
+	if pl.PureRandom {
+		return albums[rng.Intn(len(albums))]
 	}
 
 	albumCutoff := now.Add(-time.Duration(pl.AvoidSameAlbumMinutes) * time.Minute)
@@ -725,6 +737,9 @@ func pickTrackWithAntiRepeat(
 ) trackWithAlbum {
 	if len(tracks) == 1 {
 		return tracks[0]
+	}
+	if pl.PureRandom {
+		return tracks[rng.Intn(len(tracks))]
 	}
 
 	trackCutoff := now.Add(-time.Duration(pl.AvoidSameTrackMinutes) * time.Minute)

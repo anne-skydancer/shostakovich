@@ -46,6 +46,9 @@ type TrackEntry struct {
 	IsEncrypted      bool     `json:"is_encrypted"`
 	IsClipped        bool     `json:"is_clipped"`
 	ClippedPlayCount uint16   `json:"clipped_play_count"`
+	CueInFrames48k   *uint64  `json:"cue_in_frames_48k,omitempty"`
+	CueOutFrames48k  *uint64  `json:"cue_out_frames_48k,omitempty"`
+	CrossfadeMs      *uint32  `json:"crossfade_ms,omitempty"`
 }
 
 // AlbumFolder represents an atomic whole-disc / multi-disc work folder under

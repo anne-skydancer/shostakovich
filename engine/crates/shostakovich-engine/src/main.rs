@@ -12,9 +12,11 @@
 
 mod analyzer;
 mod livedj;
+mod waveform;
 
 use analyzer::analyze_library_directory;
 use livedj::{LiveDjBridge, LiveDjCrossfader, spawn_loopback_dj_listener};
+use waveform::compute_file_waveform;
 use shostakovich_codecs::decoder::decode_file_to_48k_stereo;
 use shostakovich_codecs::encoders::{
     HlsVariantPackager, OxiVorbisStreamEncoder, RustyMp3StreamEncoder,
@@ -28,8 +30,8 @@ use shostakovich_dsp::{
     compute_static_gain_linear, evaluate_track_eligibility,
 };
 use shostakovich_ipc::{
-    BroadcastUnit, IPC_PROTOCOL_VERSION, JsonRpcRequest, JsonRpcResponse, PlaybackCursorState,
-    QueuedTrack, StationSnapshot, read_frame, write_frame,
+    BroadcastUnit, BroadcastUnitKind, IPC_PROTOCOL_VERSION, JsonRpcRequest, JsonRpcResponse,
+    PlaybackCursorState, StationSnapshot, read_frame, write_frame,
 };
 use shostakovich_lua::{
     LuaAsyncWorker, LuaHookScript, LuaSandboxLimits, LuaStationRuntime, LuaTrackContext,
@@ -355,13 +357,15 @@ impl OutputGraph {
 }
 
 /// Attempts to load the next playable track within `unit` starting at `start_idx`.
-/// Returns `(chosen_idx, raw_48k_stereo_samples, static_gain_linear)` so intra-album
-/// transitions stitch sample-accurately ahead of the station's [`BroadcastProcessor`].
+/// Applies sample-accurate `cue_in_frames_48k` / `cue_out_frames_48k` trimming and returns
+/// `(chosen_idx, trimmed_48k_stereo_samples, static_gain_linear, crossfade_samples_stereo)`.
+/// Note: inside `BroadcastUnitKind::Album`, `crossfade_samples_stereo` is ALWAYS `0` so
+/// classical movements and multi-disc operas play 100% gaplessly without crossfade damage.
 fn load_next_playable_track_in_unit(
     snap: &StationSnapshot,
     unit: &BroadcastUnit,
     start_idx: usize,
-) -> Option<(usize, Vec<f32>, f32)> {
+) -> Option<(usize, Vec<f32>, f32, usize)> {
     let mut idx = start_idx;
     while idx < unit.tracks.len() {
         let candidate = &unit.tracks[idx];
@@ -378,14 +382,40 @@ fn load_next_playable_track_in_unit(
         }
 
         if let Ok(decoded) = decode_file_to_48k_stereo(Path::new(&candidate.file_path)) {
-            if !decoded.samples_48k_stereo.is_empty() {
-                let gain = compute_static_gain_linear(
-                    snap.dsp_preset,
-                    snap.target_lufs,
-                    candidate.track_lufs,
-                    candidate.album_lufs,
-                );
-                return Some((idx, decoded.samples_48k_stereo, gain));
+            let total_frames = decoded.samples_48k_stereo.len() / ENGINE_CHANNELS;
+            if total_frames > 0 {
+                let start_frame = candidate
+                    .cue_in_frames_48k
+                    .map(|f| (f as usize).min(total_frames))
+                    .unwrap_or(0);
+                let end_frame = candidate
+                    .cue_out_frames_48k
+                    .map(|f| (f as usize).clamp(start_frame, total_frames))
+                    .unwrap_or(total_frames);
+
+                if end_frame > start_frame {
+                    let trimmed =
+                        decoded.samples_48k_stereo[start_frame * 2..end_frame * 2].to_vec();
+                    let gain = compute_static_gain_linear(
+                        snap.dsp_preset,
+                        snap.target_lufs,
+                        candidate.track_lufs,
+                        candidate.album_lufs,
+                    );
+                    let xfade_samples = if unit.kind == BroadcastUnitKind::Track {
+                        candidate
+                            .crossfade_ms
+                            .map(|ms| {
+                                (((u64::from(ms) * u64::from(ENGINE_SAMPLE_RATE_HZ)) / 1000)
+                                    as usize)
+                                    * ENGINE_CHANNELS
+                            })
+                            .unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    return Some((idx, trimmed, gain, xfade_samples));
+                }
             }
         }
         idx += 1;
@@ -433,6 +463,7 @@ pub fn run_broadcast_loop(state: Arc<EngineSharedState>, max_quanta_for_test: Op
     let mut current_pcm: Vec<f32> = Vec::new();
     let mut pcm_offset: usize = 0;
     let mut current_static_gain: f32 = 1.0;
+    let mut outgoing_xfade_tail: Vec<f32> = Vec::new();
     let mut pause_samples_remaining: usize = 0;
     let mut was_live_dj = false;
 
@@ -536,9 +567,39 @@ pub fn run_broadcast_loop(state: Arc<EngineSharedState>, max_quanta_for_test: Op
             pcm_offset = 0;
 
             if let Some(ref u) = active_unit.clone() {
-                if let Some((chosen_idx, samples, gain)) =
+                if let Some((chosen_idx, mut samples, gain, xfade_samples)) =
                     load_next_playable_track_in_unit(&snap, u, next_track_idx_in_unit)
                 {
+                    // Apply equal-power track-to-track crossfade if an outgoing Track tail was reserved!
+                    if !outgoing_xfade_tail.is_empty() && u.kind == BroadcastUnitKind::Track {
+                        let overlap = outgoing_xfade_tail.len().min(samples.len());
+                        let overlap_frames = (overlap / 2).max(1);
+                        for f_idx in 0..overlap_frames {
+                            let pos = (f_idx as f32) / (overlap_frames as f32);
+                            let theta = pos * std::f32::consts::FRAC_PI_2;
+                            let g_out = theta.cos();
+                            let g_in = theta.sin();
+                            let s0 = f_idx * 2;
+                            samples[s0] =
+                                (outgoing_xfade_tail[s0] * g_out + samples[s0] * gain * g_in)
+                                    / gain.max(1e-6);
+                            samples[s0 + 1] = (outgoing_xfade_tail[s0 + 1] * g_out
+                                + samples[s0 + 1] * gain * g_in)
+                                / gain.max(1e-6);
+                        }
+                        outgoing_xfade_tail.clear();
+                    } else {
+                        outgoing_xfade_tail.clear();
+                    }
+
+                    // Reserve tail samples for the *next* Track-unit crossfade when configured
+                    if xfade_samples > 0 && samples.len() > xfade_samples * 2 {
+                        let cut = samples.len() - xfade_samples;
+                        outgoing_xfade_tail.clear();
+                        outgoing_xfade_tail.extend(samples[cut..].iter().map(|&s| s * gain));
+                        samples.truncate(cut);
+                    }
+
                     let track = &u.tracks[chosen_idx];
                     next_track_idx_in_unit = chosen_idx + 1;
                     current_pcm = samples;
@@ -800,12 +861,42 @@ fn main() -> ExitCode {
             "  shostakovich-engine --station <slug> --runtime-dir <path> [--snapshot <file>]"
         );
         println!("  shostakovich-engine --analyze-library <media-dir>");
+        println!("  shostakovich-engine --waveform <audio-file> [--buckets <16..2048>]");
         println!(
             "Defaults: preset={:?}, lua_max_mem={} MiB",
             DspPreset::Classical,
             LuaSandboxLimits::default().max_memory_bytes / (1024 * 1024)
         );
         return ExitCode::SUCCESS;
+    }
+
+    if let Some(pos) = args.iter().position(|a| a == "--waveform") {
+        let Some(file_str) = args.get(pos + 1) else {
+            eprintln!("shostakovich-engine error: --waveform requires an audio file path");
+            return ExitCode::FAILURE;
+        };
+        let buckets = args
+            .iter()
+            .position(|a| a == "--buckets")
+            .and_then(|p| args.get(p + 1))
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(200);
+        match compute_file_waveform(Path::new(file_str), buckets) {
+            Ok(rep) => match serde_json::to_string_pretty(&rep) {
+                Ok(json) => {
+                    println!("{json}");
+                    return ExitCode::SUCCESS;
+                }
+                Err(e) => {
+                    eprintln!("shostakovich-engine serialize error: {e}");
+                    return ExitCode::FAILURE;
+                }
+            },
+            Err(e) => {
+                eprintln!("shostakovich-engine waveform error: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
     }
 
     if let Some(pos) = args.iter().position(|a| a == "--analyze-library") {
@@ -900,7 +991,7 @@ fn main() -> ExitCode {
 mod tests {
     use super::*;
     use livedj::handle_dj_stream;
-    use shostakovich_ipc::{BroadcastUnitKind, DjAccountSnapshot, MountSnapshot};
+    use shostakovich_ipc::{DjAccountSnapshot, MountSnapshot, QueuedTrack};
     use std::net::{TcpListener, TcpStream};
 
     fn build_wav_bytes_48k_stereo(frames: usize) -> Vec<u8> {
@@ -1145,6 +1236,9 @@ mod tests {
             is_encrypted: false,
             is_clipped: false,
             clipped_play_count: 0,
+            cue_in_frames_48k: None,
+            cue_out_frames_48k: None,
+            crossfade_ms: None,
         };
 
         let aida_unit = BroadcastUnit {
@@ -1213,6 +1307,60 @@ mod tests {
                 .unwrap(),
             vec!["Celeste Aida", "O patria mia", "Blue in Green"]
         );
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn trims_sample_accurate_cue_points_and_generates_waveform_peaks() {
+        let tmp_dir = env::temp_dir().join(format!("shost-cue-wf-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).expect("mkdir");
+
+        let track_path = tmp_dir.join("01 Cue Test.wav");
+        // Write 10 quanta (11,520 frames) of audio
+        write_test_wav_48k_stereo(&track_path, RENDER_QUANTUM_FRAMES * 10);
+
+        let wf = compute_file_waveform(&track_path, 64).expect("waveform envelope");
+        assert_eq!(wf.buckets, 64);
+        assert_eq!(wf.duration_frames_48k, (RENDER_QUANTUM_FRAMES * 10) as u64);
+        assert!(wf.peaks.iter().any(|&p| p > 0.1));
+
+        // Trim cue_in = 2 quanta, cue_out = 4 quanta -> exact 2 quanta playable!
+        let unit = BroadcastUnit {
+            unit_id: "track:1".into(),
+            kind: BroadcastUnitKind::Track,
+            playlist_id: 1,
+            playlist_name: "Singles".into(),
+            album_key: String::new(),
+            artist_key: String::new(),
+            composer_key: String::new(),
+            pause_after_ms: 0,
+            allow_mid_unit_intermissions: true,
+            tracks: vec![QueuedTrack {
+                media_id: 1,
+                file_path: track_path.to_string_lossy().into_owned(),
+                title: "Cue Test".into(),
+                artist: "Test".into(),
+                album: String::new(),
+                disc_number: 1,
+                track_number: 1,
+                track_lufs: Some(-18.0),
+                album_lufs: None,
+                is_encrypted: false,
+                is_clipped: false,
+                clipped_play_count: 0,
+                cue_in_frames_48k: Some((RENDER_QUANTUM_FRAMES * 2) as u64),
+                cue_out_frames_48k: Some((RENDER_QUANTUM_FRAMES * 4) as u64),
+                crossfade_ms: Some(24),
+            }],
+        };
+
+        let snap = default_standby_snapshot("singles");
+        let (_, trimmed, _, xfade) =
+            load_next_playable_track_in_unit(&snap, &unit, 0).expect("loaded trimmed track");
+        assert_eq!(trimmed.len(), RENDER_QUANTUM_FRAMES * 2 * ENGINE_CHANNELS);
+        assert!(xfade > 0);
 
         let _ = fs::remove_dir_all(&tmp_dir);
     }

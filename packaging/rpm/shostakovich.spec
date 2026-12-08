@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: GPL-3.0-only
 Name:           shostakovich
-Version:        0.1.0~beta1
+Version:        0.1.0~beta2
 Release:        1%{?dist}
 Summary:        Native Rust, Go, and Lua 5.4 internet radio broadcasting platform
 License:        GPL-3.0-only
 URL:            https://github.com/anne-skydancer/shostakovich
-Source0:        %{url}/archive/refs/tags/v0.1.0-beta1.tar.gz
+Source0:        %{url}/archive/refs/tags/v0.1.0-beta2.tar.gz
 
 BuildRequires:  cargo
 BuildRequires:  rust
@@ -21,7 +21,7 @@ built for hardened Linux chroots (s6, dinit, OpenRC, systemd) and FreeBSD VNET
 jails without Docker.
 
 %prep
-%autosetup -n %{name}-0.1.0-beta1
+%autosetup -n %{name}-0.1.0-beta2
 
 %build
 cd engine && cargo build --release --offline --locked

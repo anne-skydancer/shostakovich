@@ -20,6 +20,7 @@ import (
 	"github.com/anne-skydancer/shostakovich/control/internal/edge"
 	"github.com/anne-skydancer/shostakovich/control/internal/ops"
 	"github.com/anne-skydancer/shostakovich/control/internal/playlist"
+	"github.com/anne-skydancer/shostakovich/control/internal/podcast"
 	"github.com/anne-skydancer/shostakovich/control/internal/runner"
 	"github.com/anne-skydancer/shostakovich/control/internal/state"
 	"github.com/anne-skydancer/shostakovich/control/internal/storage"
@@ -545,6 +546,147 @@ func (s *Server) handleStationSubroutes(w http.ResponseWriter, r *http.Request) 
 			"encrypted_drm":   encrypted,
 		})
 
+	case "waveform":
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		st, err := s.store.GetStation(slug)
+		if err != nil {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+			return
+		}
+		rel := strings.TrimLeft(strings.ReplaceAll(r.URL.Query().Get("path"), "\\", "/"), "/")
+		cleanRel := filepath.Clean(filepath.FromSlash(rel))
+		if cleanRel == "." || strings.HasPrefix(cleanRel, "..") || filepath.IsAbs(cleanRel) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid relative track path"})
+			return
+		}
+		fullTrack := filepath.Join(filepath.Clean(st.MediaDir), cleanRel)
+		if !strings.HasPrefix(fullTrack, filepath.Clean(st.MediaDir)+string(filepath.Separator)) {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "path escapes station media directory"})
+			return
+		}
+		out, err := exec.Command("shostakovich-engine", "--waveform", fullTrack, "--buckets", "160").Output()
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": fmt.Sprintf("waveform extraction failed: %v", err)})
+			return
+		}
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(out)
+
+	case "media-cues":
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		var req struct {
+			RelativePath   string  `json:"relative_path"`
+			CueInFrames48k *uint64 `json:"cue_in_frames_48k"`
+			CueOutFrames48k *uint64 `json:"cue_out_frames_48k"`
+			CrossfadeMs    *uint32 `json:"crossfade_ms"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+			return
+		}
+		st, err := s.store.SetMediaCueOverlay(slug, req.RelativePath, req.CueInFrames48k, req.CueOutFrames48k, req.CrossfadeMs)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		if err := MaterializeAndPushStation(s.store, *st, s.runtimeDir); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"saved": true, "relative_path": req.RelativePath})
+
+	case "webdj":
+		djPort, djUser, djPass, err := s.store.ResolveInternalWebDJCredentials(slug)
+		if err != nil {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+			return
+		}
+		showTitle := r.URL.Query().Get("title")
+		addr := fmt.Sprintf("127.0.0.1:%d", djPort)
+		if err := RelayBrowserWebDJ(w, r, addr, djUser, djPass, showTitle); err != nil {
+			// If upgrade has not occurred yet, emit JSON error
+			writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		}
+
+	case "recordings":
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		recs, err := s.store.ListStationRecordings(slug)
+		if err != nil {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, recs)
+
+	case "podcast":
+		switch r.Method {
+		case http.MethodGet:
+			st, err := s.store.GetStation(slug)
+			if err != nil {
+				writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{
+				"config":   st.PodcastConfig,
+				"episodes": st.PodcastEpisodes,
+				"rss_url":  fmt.Sprintf("http://%s/%s/podcast.xml", s.store.PublicHost(), st.Slug),
+			})
+
+		case http.MethodPost:
+			var cfg podcast.Config
+			if err := json.NewDecoder(r.Body).Decode(&cfg); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+				return
+			}
+			st, err := s.store.UpdatePodcastConfig(slug, cfg)
+			if err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+				return
+			}
+			if err := MaterializeStationArtifacts(s.store, *st, s.runtimeDir); err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+				return
+			}
+			writeJSON(w, http.StatusOK, st.PodcastConfig)
+
+		default:
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		}
+
+	case "podcast/episodes":
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		var req struct {
+			RecordingFilename string `json:"recording_filename"`
+			Title             string `json:"title"`
+			Description       string `json:"description"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+			return
+		}
+		ep, st, err := s.store.PublishRecordingToPodcast(slug, req.RecordingFilename, req.Title, req.Description)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		if err := MaterializeStationArtifacts(s.store, *st, s.runtimeDir); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusCreated, ep)
+
 	default:
 		http.NotFound(w, r)
 	}
@@ -814,6 +956,11 @@ func MaterializeStationArtifacts(store *state.Store, st state.Station, runtimeDi
 	iceXML := edge.RenderIcecastXML(st, store.PublicHost(), stDir)
 	if err := edge.WriteAtomicFile(filepath.Join(stDir, "icecast.xml"), []byte(iceXML), 0o600); err != nil {
 		return fmt.Errorf("write icecast.xml: %w", err)
+	}
+
+	rssXML := podcast.RenderRSS(st.PodcastConfig, st.PodcastEpisodes, store.PublicHost(), st.Slug, false)
+	if err := edge.WriteAtomicFile(filepath.Join(stDir, "public", "podcast.xml"), []byte(rssXML), 0o644); err != nil {
+		return fmt.Errorf("write podcast.xml: %w", err)
 	}
 
 	ngxConf, err := edge.RenderNginxConfig(edge.NginxPlatformInput{
