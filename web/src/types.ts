@@ -62,6 +62,46 @@ export interface MountConfig {
   enable_autodj: boolean;
 }
 
+export interface HLSVariantConfig {
+  name: string;
+  bitrate_kbps: number;
+}
+
+export interface MediaFolderEntry {
+  name: string;
+  relative_path: string;
+  subfolder_count: number;
+  track_count: number;
+}
+
+export interface MediaFileEntry {
+  file_name: string;
+  relative_path: string;
+  size_bytes: number;
+  title: string;
+  artist: string;
+  composer: string;
+  album: string;
+  disc_number: number;
+  track_number: number;
+  track_lufs?: number;
+  is_encrypted: boolean;
+  is_clipped: boolean;
+  clipped_play_count: number;
+  cue_in_frames_48k?: number;
+  cue_out_frames_48k?: number;
+  crossfade_ms?: number;
+}
+
+export interface MediaDirectoryListing {
+  current_dir: string;
+  all_folders: string[];
+  total_files: number;
+  total_bytes: number;
+  folders: MediaFolderEntry[];
+  files: MediaFileEntry[];
+}
+
 export interface StationView {
   id: number;
   slug: string;
@@ -74,6 +114,8 @@ export interface StationView {
   record_live_dj: boolean;
   dj_crossfade_ms: number;
   enable_hls: boolean;
+  hls_segment_length_sec: number;
+  hls_variants: HLSVariantConfig[];
   mounts: MountConfig[];
   playlists: Playlist[];
   stream_urls_http: string[];

@@ -16,6 +16,16 @@ Licensed under **GNU GPL-3.0** ([LICENSE](LICENSE)).
 - **Icecast** — One isolated loopback stream server per station.
 - **Vue 3 + TypeScript (`web/`)** — Clean-room management UI, WebDJ, and public station player pages.
 
+## Key Broadcast Capabilities (`v0.1.0`)
+
+- **Dedicated Visual Media & Playlist Studio (Zero External CDNs):**
+  - **Media › Music Files:** Directory breadcrumb explorer, browser drag-and-drop / folder upload with live progress bar, bulk SFTP upload option (`port 2022` using unified Studio logins with per-user SFTP toggle), inline audio auditioning, non-destructive metadata & multi-disc ordering editor, sample-accurate `48 kHz` SVG waveform cue editor, and batch playlist assignment.
+  - **Media › Playlists:** Four playback modes (`Random Albums`, `Random Tracks`, `Sequential Albums`, `Sequential Tracks`) with mandatory deck-cycle exhaustion and anti-repeat cooldowns, sacred whole-album completion across schedule transitions, and streamlined **Either / Or** media assignment (`Dynamic Folders` auto-syncing future uploads vs. full-library `Library Selection List` with one-click whole-album and individual track checkboxes).
+- **Simultaneous Multi-Mount Icecast & Toggleable Adaptive HLS:**
+  - Simultaneous `64`–`320 kbps` `MP3`, `Ogg Vorbis`, and `AAC-LC` mounts per station, with selectable **Classical & Acoustic Reference** vs. **General Music / Fast** MP3 psychoacoustic profiles and live ON/OFF adaptive multi-bitrate `HLS` (`/<station>/hls/live.m3u8`).
+- **ITU-R BS.1770-4 Loudness, Open 48 kHz Broadcast DSP & Browser WebDJ:**
+  - Album-integrated and track-integrated LUFS + `4x` oversampled True-Peak scanning, clipped/DRM media quarantine, zero-plugin `48 kHz` stereo WebSocket WebDJ with equal-power crossfade and MP3 broadcast recording, static `nginx` RSS 2.0 podcast syndication, and three strictly opt-in online metadata services (`MusicBrainz & Cover Art Archive`, `GnuDB`, `Last.fm` — all OFF by default, zero social-media hooks).
+
 ## Target Platforms & Init Neutrality
 
 - **FreeBSD:** VNET jails on **ZFS** or **UFS**, native `pkg` packages, and `rc.d` (`rc.subr` + `daemon(8)`) service scripts.
