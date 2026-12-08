@@ -3,4 +3,10 @@ name = "shostakovich-ipc"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Length-prefixed Unix-socket IPC framing and autonomous station snapshot contracts"
+description = "Length-prefixed Unix-socket IPC framing, JSON-RPC 2.0 envelopes, and autonomous station snapshot types"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+shostakovich-codecs = { path = "../shostakovich-codecs" }
+shostakovich-dsp = { path = "../shostakovich-dsp" }

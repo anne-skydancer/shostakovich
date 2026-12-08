@@ -3,4 +3,7 @@ name = "shostakovich-dsp"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "48 kHz f32 broadcast DSP contracts, presets, album-level gain, and clipped-track quarantine logic"
+description = "48 kHz f32 broadcast DSP, stereo resampling, album-level gain, and clipped-track quarantine"
+
+[dependencies]
+serde = { workspace = true }

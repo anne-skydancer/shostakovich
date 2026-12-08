@@ -1,6 +1,6 @@
 PORTNAME=	shostakovich
 DISTVERSIONPREFIX=	v
-DISTVERSION=	0.1.0-alpha1
+DISTVERSION=	0.1.0-alpha2
 CATEGORIES=	audio www
 
 MAINTAINER=	anne@skydancerfamily.net
@@ -10,11 +10,14 @@ WWW=		https://github.com/anne-skydancer/shostakovich
 LICENSE=	GPLv3
 LICENSE_FILE=	${WRKSRC}/LICENSE
 
-BUILD_DEPENDS=	rustc:lang/rust
 RUN_DEPENDS=	icecast:audio/icecast \
 		nginx:www/nginx
 
-USES=		go:1.24+,no_targets
+USES=		cargo go:1.24+,no_targets
+CARGO_SRC_SUBDIR=	engine
+CARGO_BUILD=	no
+CARGO_INSTALL=	no
+CARGO_TEST=	no
 CGO_ENABLED=	0
 
 USE_GITHUB=	yes
@@ -39,7 +42,6 @@ FFMPEG_RUN_DEPENDS=	ffmpeg:multimedia/ffmpeg
 PGSQL_USES=		pgsql
 PGSQL_VARS=		WANT_PGSQL=server
 
-CARGO_ENV=	CARGO_HOME=${WRKDIR}/cargo-home
 GO_ENV+=	GOTOOLCHAIN=local \
 		GOPROXY=off \
 		GOFLAGS="-mod=readonly" \
@@ -47,8 +49,10 @@ GO_ENV+=	GOTOOLCHAIN=local \
 		GOPATH=${WRKDIR}/gopath
 
 do-build:
-	cd ${WRKSRC}/engine && ${SETENV} ${MAKE_ENV} ${CARGO_ENV} \
-		cargo build --release --offline --locked --jobs ${MAKE_JOBS_NUMBER}
+	@${CARGO_CARGO_RUN} build \
+		--manifest-path ${CARGO_CARGOTOML} \
+		--offline \
+		${CARGO_BUILD_ARGS}
 	${MKDIR} ${WRKDIR}/bin
 	cd ${WRKSRC}/control && ${SETENV} ${MAKE_ENV} ${GO_ENV} GO111MODULE=on \
 		${GO_CMD} build ${GO_BUILDFLAGS} -mod=readonly -o ${WRKDIR}/bin/shostakovich-control ./cmd/shostakovich-control
@@ -57,14 +61,18 @@ do-build:
 	cd ${WRKSRC}/control && ${SETENV} ${MAKE_ENV} ${GO_ENV} GO111MODULE=on \
 		${GO_CMD} build ${GO_BUILDFLAGS} -mod=readonly -o ${WRKDIR}/bin/shostakovich ./cmd/shostakovich
 
+post-build: do-test
+
 do-test:
-	cd ${WRKSRC}/engine && ${SETENV} ${MAKE_ENV} ${CARGO_ENV} \
-		cargo test --release --offline --locked --jobs ${MAKE_JOBS_NUMBER}
+	@${CARGO_CARGO_RUN} test \
+		--manifest-path ${CARGO_CARGOTOML} \
+		--offline \
+		${CARGO_TEST_ARGS}
 	cd ${WRKSRC}/control && ${SETENV} ${MAKE_ENV} ${GO_ENV} GO111MODULE=on \
-		${GO_CMD} test ${GO_TESTFLAGS} -mod=readonly ./...
+		${GO_CMD} test -v ${GO_TESTFLAGS} -mod=readonly ./...
 
 do-install:
-	${INSTALL_PROGRAM} ${WRKSRC}/engine/target/release/shostakovich-engine \
+	${INSTALL_PROGRAM} ${CARGO_TARGET_DIR}/release/shostakovich-engine \
 		${STAGEDIR}${PREFIX}/bin/shostakovich-engine
 	${INSTALL_PROGRAM} ${WRKDIR}/bin/shostakovich-control \
 		${STAGEDIR}${PREFIX}/bin/shostakovich-control

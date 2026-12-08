@@ -1,0 +1,607 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+// Package state manages platform ownership lifecycle (one-time UNCLAIMED -> OWNED
+// setup lock that never re-opens on empty/corrupted user tables), opt-in metadata
+// services (all off by default), stations, mounts, HLS streams, and autonomous
+// engine snapshot generation.
+package state
+
+import (
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+)
+
+var (
+	ErrAlreadyClaimed   = errors.New("state: platform is already claimed; setup is permanently disabled")
+	ErrSetupLocked      = errors.New("state: OWNED.lock present; refusing to re-arm setup on missing/damaged state")
+	ErrInvalidClaimCode = errors.New("state: invalid one-time setup claim secret")
+	ErrInvalidSlug      = errors.New("state: station slug must match ^[a-z0-9][a-z0-9-]{0,47}$")
+	ErrDuplicateStation = errors.New("state: station slug already exists")
+	ErrAuthFailed       = errors.New("state: invalid credentials")
+)
+
+var validSlugRe = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,47}$`)
+
+type LifecycleState string
+
+const (
+	LifecycleUnclaimed LifecycleState = "UNCLAIMED"
+	LifecycleOwned     LifecycleState = "OWNED"
+)
+
+type User struct {
+	ID              int64     `json:"id"`
+	Email           string    `json:"email"`
+	DisplayName     string    `json:"display_name"`
+	PasswordHash    string    `json:"password_hash"`
+	PasswordSaltHex string    `json:"password_salt_hex"`
+	IsPlatformAdmin bool      `json:"is_platform_admin"`
+	CreatedAt       time.Time `json:"created_at"`
+}
+
+type MetadataServiceConfig struct {
+	ServiceKey         string `json:"service_key"` // "musicbrainz", "gnudb", "lastfm"
+	Enabled            bool   `json:"enabled"`     // Always false by default
+	EndpointURL        string `json:"endpoint_url"`
+	ContactUserAgent   string `json:"contact_user_agent,omitempty"`
+	HasEncryptedAPIKey bool   `json:"has_encrypted_api_key"`
+	apiKeyCipherHex    string
+}
+
+type MountConfig struct {
+	MountPath    string `json:"mount_path"`   // e.g. "/radio.mp3"
+	DisplayName  string `json:"display_name"` // e.g. "192 kbps MP3"
+	Format       string `json:"format"`       // "mp3", "ogg_vorbis", "aac_lc"
+	BitrateKbps  uint16 `json:"bitrate_kbps"`
+	IsDefault    bool   `json:"is_default"`
+	IsPublic     bool   `json:"is_public"`
+	EnableAutoDJ bool   `json:"enable_autodj"`
+}
+
+type HLSVariantConfig struct {
+	Name        string `json:"name"`
+	BitrateKbps uint16 `json:"bitrate_kbps"`
+}
+
+type QueuedTrack struct {
+	MediaID          uint64   `json:"media_id"`
+	FilePath         string   `json:"file_path"`
+	Title            string   `json:"title"`
+	Artist           string   `json:"artist"`
+	Album            string   `json:"album"`
+	TrackLUFS        *float32 `json:"track_lufs"`
+	AlbumLUFS        *float32 `json:"album_lufs"`
+	IsEncrypted      bool     `json:"is_encrypted"`
+	IsClipped        bool     `json:"is_clipped"`
+	ClippedPlayCount uint16   `json:"clipped_play_count"`
+}
+
+// EngineSnapshot matches Rust's shostakovich_ipc::StationSnapshot wire JSON schema.
+type EngineSnapshot struct {
+	StationSlug           string             `json:"station_slug"`
+	StationName           string             `json:"station_name"`
+	StationDescription    string             `json:"station_description"`
+	StationGenre          string             `json:"station_genre"`
+	PublicHost            string             `json:"public_host"`
+	IcecastLoopbackPort   uint16             `json:"icecast_loopback_port"`
+	IcecastSourceUser     string             `json:"icecast_source_user"`
+	IcecastSourcePassword string             `json:"icecast_source_password"`
+	DSPPreset             string             `json:"dsp_preset"`
+	TargetLUFS            float32            `json:"target_lufs"`
+	ShareEncoders         bool               `json:"share_encoders"`
+	Mounts                []MountConfig      `json:"mounts"`
+	EnableHLS             bool               `json:"enable_hls"`
+	HLSSegmentLengthSec   uint16             `json:"hls_segment_length_sec"`
+	HLSSegmentsInPlaylist uint16             `json:"hls_segments_in_playlist"`
+	HLSSegmentsOverhead   uint16             `json:"hls_segments_overhead"`
+	HLSVariants           []HLSVariantConfig `json:"hls_variants"`
+	Queue                 []QueuedTrack      `json:"queue"`
+}
+
+type Station struct {
+	ID                    int64              `json:"id"`
+	Slug                  string             `json:"slug"`
+	Name                  string             `json:"name"`
+	Description           string             `json:"description"`
+	Genre                 string             `json:"genre"`
+	Timezone              string             `json:"timezone"`
+	MediaDir              string             `json:"media_dir"`
+	RecordingsDir         string             `json:"recordings_dir"`
+	IcecastLoopbackPort   uint16             `json:"icecast_loopback_port"`
+	DJLoopbackPort        uint16             `json:"dj_loopback_port"`
+	IcecastSourcePassword string             `json:"-"`
+	IcecastAdminPassword  string             `json:"-"`
+	DSPPreset             string             `json:"dsp_preset"`
+	ShareEncoders         bool               `json:"share_encoders"`
+	EnableHLS             bool               `json:"enable_hls"`
+	HLSSegmentLengthSec   uint16             `json:"hls_segment_length_sec"`
+	HLSSegmentsInPlaylist uint16             `json:"hls_segments_in_playlist"`
+	HLSSegmentsOverhead   uint16             `json:"hls_segments_overhead"`
+	Mounts                []MountConfig      `json:"mounts"`
+	HLSVariants           []HLSVariantConfig `json:"hls_variants"`
+	CreatedAt             time.Time          `json:"created_at"`
+}
+
+// PersistedStation carries Icecast secrets on disk (mode 0600) while keeping them redacted from API responses.
+type persistedStation struct {
+	Station
+	SourcePassword string `json:"source_password"`
+	AdminPassword  string `json:"admin_password"`
+}
+
+type persistedData struct {
+	Lifecycle          LifecycleState                   `json:"lifecycle"`
+	ClaimedAt          *time.Time                       `json:"claimed_at,omitempty"`
+	PublicHost         string                           `json:"public_host"`
+	JailOrChrootName   string                           `json:"jail_or_chroot_name"`
+	Users              []User                           `json:"users"`
+	RecoveryCodeHashes []string                         `json:"recovery_code_hashes"`
+	MetadataServices   map[string]MetadataServiceConfig `json:"metadata_services"`
+	Stations           []persistedStation               `json:"stations"`
+}
+
+type Store struct {
+	mu         sync.RWMutex
+	dataDir    string
+	claimToken string
+	data       persistedData
+}
+
+// Open loads existing platform state from dataDir or initializes an UNCLAIMED instance.
+// If OWNED.lock exists on disk while state is missing or UNCLAIMED, Open fails closed
+// so database loss can never re-open initial setup.
+func Open(dataDir string, defaultPublicHost string) (*Store, error) {
+	if err := os.MkdirAll(dataDir, 0o750); err != nil {
+		return nil, fmt.Errorf("mkdir data dir: %w", err)
+	}
+	stateFile := filepath.Join(dataDir, "platform_state.json")
+	lockFile := filepath.Join(dataDir, "OWNED.lock")
+	tokenFile := filepath.Join(dataDir, "claim.token")
+
+	_, lockExistsErr := os.Stat(lockFile)
+	lockExists := lockExistsErr == nil
+
+	s := &Store{dataDir: dataDir}
+	raw, readErr := os.ReadFile(stateFile)
+	if readErr == nil {
+		if err := json.Unmarshal(raw, &s.data); err != nil {
+			return nil, fmt.Errorf("corrupt platform_state.json: %w", err)
+		}
+		for i := range s.data.Stations {
+			s.data.Stations[i].Station.IcecastSourcePassword = s.data.Stations[i].SourcePassword
+			s.data.Stations[i].Station.IcecastAdminPassword = s.data.Stations[i].AdminPassword
+		}
+		if lockExists && s.data.Lifecycle != LifecycleOwned {
+			return nil, ErrSetupLocked
+		}
+		if s.data.Lifecycle == LifecycleUnclaimed {
+			tok, err := loadOrCreateClaimToken(tokenFile)
+			if err != nil {
+				return nil, err
+			}
+			s.claimToken = tok
+		}
+		return s, nil
+	}
+
+	if !errors.Is(readErr, os.ErrNotExist) {
+		return nil, readErr
+	}
+	if lockExists {
+		// Fail closed: OWNED.lock exists without platform_state.json -> never re-open setup!
+		return nil, ErrSetupLocked
+	}
+
+	if defaultPublicHost == "" {
+		defaultPublicHost = "localhost"
+	}
+	s.data = persistedData{
+		Lifecycle:        LifecycleUnclaimed,
+		PublicHost:       defaultPublicHost,
+		JailOrChrootName: "streaming-server",
+		MetadataServices: map[string]MetadataServiceConfig{
+			"musicbrainz": {ServiceKey: "musicbrainz", Enabled: false, EndpointURL: "https://musicbrainz.org/ws/2"},
+			"gnudb":       {ServiceKey: "gnudb", Enabled: false, EndpointURL: "https://gnudb.gnudb.org/~cddb/cddb.cgi"},
+			"lastfm":      {ServiceKey: "lastfm", Enabled: false, EndpointURL: "https://ws.audioscrobbler.com/2.0/"},
+		},
+	}
+	tok, err := loadOrCreateClaimToken(tokenFile)
+	if err != nil {
+		return nil, err
+	}
+	s.claimToken = tok
+	if err := s.saveLocked(); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+func (s *Store) IsUnclaimed() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.data.Lifecycle == LifecycleUnclaimed
+}
+
+func (s *Store) PublicHost() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.data.PublicHost
+}
+
+// ClaimTokenPath returns the host-admin-readable one-time claim secret file path.
+func (s *Store) ClaimTokenPath() string {
+	return filepath.Join(s.dataDir, "claim.token")
+}
+
+// ClaimInitialOwner creates the first platform administrator, permanently locks
+// LifecycleState to OWNED, writes OWNED.lock, deletes claim.token, and returns 8
+// one-time offline recovery codes. If skipTokenCheckForCLI is true (used only by
+// the root in-jail `shostakovich setup` CLI), claimToken is not required.
+func (s *Store) ClaimInitialOwner(
+	claimToken string,
+	skipTokenCheckForCLI bool,
+	email string,
+	displayName string,
+	password string,
+	publicHost string,
+) ([]string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.data.Lifecycle != LifecycleUnclaimed {
+		return nil, ErrAlreadyClaimed
+	}
+	if !skipTokenCheckForCLI {
+		if s.claimToken == "" || subtle.ConstantTimeCompare([]byte(strings.TrimSpace(claimToken)), []byte(s.claimToken)) != 1 {
+			return nil, ErrInvalidClaimCode
+		}
+	}
+	if strings.TrimSpace(email) == "" || len(password) < 10 {
+		return nil, errors.New("state: email required and password must be at least 10 characters")
+	}
+
+	saltHex, hashHex, err := hashPassword(password)
+	if err != nil {
+		return nil, err
+	}
+
+	recoveryPlain := make([]string, 8)
+	recoveryHashes := make([]string, 8)
+	for i := 0; i < 8; i++ {
+		code, err := randomHex(8) // 16 hex chars per recovery code
+		if err != nil {
+			return nil, err
+		}
+		recoveryPlain[i] = code
+		sum := sha256.Sum256([]byte(code))
+		recoveryHashes[i] = hex.EncodeToString(sum[:])
+	}
+
+	now := time.Now().UTC()
+	if strings.TrimSpace(publicHost) != "" {
+		s.data.PublicHost = strings.TrimSpace(publicHost)
+	}
+	if strings.TrimSpace(displayName) == "" {
+		displayName = "Platform Owner"
+	}
+
+	s.data.Users = append(s.data.Users, User{
+		ID:              1,
+		Email:           strings.TrimSpace(email),
+		DisplayName:     strings.TrimSpace(displayName),
+		PasswordHash:    hashHex,
+		PasswordSaltHex: saltHex,
+		IsPlatformAdmin: true,
+		CreatedAt:       now,
+	})
+	s.data.RecoveryCodeHashes = recoveryHashes
+	s.data.Lifecycle = LifecycleOwned
+	s.data.ClaimedAt = &now
+	s.claimToken = ""
+
+	if err := s.saveLocked(); err != nil {
+		return nil, err
+	}
+	lockPath := filepath.Join(s.dataDir, "OWNED.lock")
+	if err := os.WriteFile(lockPath, []byte(now.Format(time.RFC3339)+"\n"), 0o440); err != nil {
+		return nil, fmt.Errorf("write OWNED.lock: %w", err)
+	}
+	_ = os.Remove(filepath.Join(s.dataDir, "claim.token"))
+	return recoveryPlain, nil
+}
+
+// Authenticate verifies an active user's email and password in constant time.
+func (s *Store) Authenticate(email, password string) (*User, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	for _, u := range s.data.Users {
+		if strings.EqualFold(u.Email, strings.TrimSpace(email)) {
+			computed := derivePasswordHex(password, u.PasswordSaltHex)
+			if subtle.ConstantTimeCompare([]byte(computed), []byte(u.PasswordHash)) == 1 {
+				copyUser := u
+				return &copyUser, nil
+			}
+			return nil, ErrAuthFailed
+		}
+	}
+	return nil, ErrAuthFailed
+}
+
+type CreateStationInput struct {
+	Slug        string
+	Name        string
+	Description string
+	Genre       string
+	Timezone    string
+	DSPPreset   string
+	EnableHLS   bool
+}
+
+// CreateStation registers a new isolated station with default MP3 + Ogg Vorbis mounts
+// (and optional HLS), allocating dedicated loopback Icecast and DJ ports.
+func (s *Store) CreateStation(in CreateStationInput) (*Station, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	slug := strings.ToLower(strings.TrimSpace(in.Slug))
+	if !validSlugRe.MatchString(slug) {
+		return nil, ErrInvalidSlug
+	}
+	for _, existing := range s.data.Stations {
+		if existing.Slug == slug {
+			return nil, ErrDuplicateStation
+		}
+	}
+
+	idx := len(s.data.Stations)
+	icePort := uint16(18000 + idx*10)
+	djPort := uint16(18005 + idx*10)
+
+	srcPass, err := randomHex(16)
+	if err != nil {
+		return nil, err
+	}
+	admPass, err := randomHex(16)
+	if err != nil {
+		return nil, err
+	}
+
+	mediaDir := filepath.Join(s.dataDir, "locations", "default-media", slug)
+	recDir := filepath.Join(s.dataDir, "locations", "default-recordings", slug)
+	for _, d := range []string{mediaDir, recDir} {
+		if err := os.MkdirAll(d, 0o750); err != nil {
+			return nil, fmt.Errorf("mkdir station storage: %w", err)
+		}
+	}
+
+	preset := in.DSPPreset
+	if preset == "" {
+		preset = "classical"
+	}
+	tz := in.Timezone
+	if tz == "" {
+		tz = "UTC"
+	}
+	name := strings.TrimSpace(in.Name)
+	if name == "" {
+		name = slug
+	}
+
+	var hlsVariants []HLSVariantConfig
+	if in.EnableHLS {
+		hlsVariants = []HLSVariantConfig{
+			{Name: "aac_128", BitrateKbps: 128},
+		}
+	}
+
+	st := Station{
+		ID:                    int64(idx + 1),
+		Slug:                  slug,
+		Name:                  name,
+		Description:           strings.TrimSpace(in.Description),
+		Genre:                 strings.TrimSpace(in.Genre),
+		Timezone:              tz,
+		MediaDir:              mediaDir,
+		RecordingsDir:         recDir,
+		IcecastLoopbackPort:   icePort,
+		DJLoopbackPort:        djPort,
+		IcecastSourcePassword: srcPass,
+		IcecastAdminPassword:  admPass,
+		DSPPreset:             preset,
+		ShareEncoders:         false,
+		EnableHLS:             in.EnableHLS,
+		HLSSegmentLengthSec:   4,
+		HLSSegmentsInPlaylist: 5,
+		HLSSegmentsOverhead:   2,
+		Mounts: []MountConfig{
+			{
+				MountPath:    "/radio.mp3",
+				DisplayName:  "192 kbps MP3",
+				Format:       "mp3",
+				BitrateKbps:  192,
+				IsDefault:    true,
+				IsPublic:     false,
+				EnableAutoDJ: true,
+			},
+			{
+				MountPath:    "/radio.ogg",
+				DisplayName:  "128 kbps Ogg Vorbis",
+				Format:       "ogg_vorbis",
+				BitrateKbps:  128,
+				IsDefault:    false,
+				IsPublic:     false,
+				EnableAutoDJ: true,
+			},
+		},
+		HLSVariants: hlsVariants,
+		CreatedAt:   time.Now().UTC(),
+	}
+
+	s.data.Stations = append(s.data.Stations, persistedStation{
+		Station:        st,
+		SourcePassword: srcPass,
+		AdminPassword:  admPass,
+	})
+	if err := s.saveLocked(); err != nil {
+		return nil, err
+	}
+	return &st, nil
+}
+
+func (s *Store) ListStations() []Station {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	out := make([]Station, len(s.data.Stations))
+	for i, ps := range s.data.Stations {
+		out[i] = ps.Station
+	}
+	return out
+}
+
+func (s *Store) ListMetadataServices() []MetadataServiceConfig {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	keys := make([]string, 0, len(s.data.MetadataServices))
+	for k := range s.data.MetadataServices {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	out := make([]MetadataServiceConfig, 0, len(keys))
+	for _, k := range keys {
+		out = append(out, s.data.MetadataServices[k])
+	}
+	return out
+}
+
+// BuildEngineSnapshot scans playable audio files in the station's MediaDir and
+// builds an autonomous StationSnapshot ready for shostakovich-engine.
+func (s *Store) BuildEngineSnapshot(st Station) EngineSnapshot {
+	s.mu.RLock()
+	pubHost := s.data.PublicHost
+	s.mu.RUnlock()
+
+	queue := scanAudioDirectory(st.MediaDir)
+	return EngineSnapshot{
+		StationSlug:           st.Slug,
+		StationName:           st.Name,
+		StationDescription:    st.Description,
+		StationGenre:          st.Genre,
+		PublicHost:            pubHost,
+		IcecastLoopbackPort:   st.IcecastLoopbackPort,
+		IcecastSourceUser:     "source",
+		IcecastSourcePassword: st.IcecastSourcePassword,
+		DSPPreset:             st.DSPPreset,
+		TargetLUFS:            -18.0,
+		ShareEncoders:         st.ShareEncoders,
+		Mounts:                st.Mounts,
+		EnableHLS:             st.EnableHLS,
+		HLSSegmentLengthSec:   st.HLSSegmentLengthSec,
+		HLSSegmentsInPlaylist: st.HLSSegmentsInPlaylist,
+		HLSSegmentsOverhead:   st.HLSSegmentsOverhead,
+		HLSVariants:           st.HLSVariants,
+		Queue:                 queue,
+	}
+}
+
+func scanAudioDirectory(dir string) []QueuedTrack {
+	allowedExt := map[string]bool{
+		".flac": true, ".wav": true, ".aiff": true, ".aif": true,
+		".mp3": true, ".ogg": true, ".opus": true, ".m4a": true, ".aac": true,
+	}
+	var tracks []QueuedTrack
+	var nextID uint64 = 1
+	_ = filepath.WalkDir(dir, func(path string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		ext := strings.ToLower(filepath.Ext(d.Name()))
+		if !allowedExt[ext] {
+			return nil
+		}
+		base := strings.TrimSuffix(d.Name(), filepath.Ext(d.Name()))
+		tracks = append(tracks, QueuedTrack{
+			MediaID:  nextID,
+			FilePath: path,
+			Title:    base,
+		})
+		nextID++
+		return nil
+	})
+	sort.Slice(tracks, func(i, j int) bool { return tracks[i].FilePath < tracks[j].FilePath })
+	return tracks
+}
+
+func (s *Store) saveLocked() error {
+	raw, err := json.MarshalIndent(&s.data, "", "  ")
+	if err != nil {
+		return err
+	}
+	dst := filepath.Join(s.dataDir, "platform_state.json")
+	tmp := dst + ".tmp"
+	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, dst)
+}
+
+func loadOrCreateClaimToken(path string) (string, error) {
+	if b, err := os.ReadFile(path); err == nil {
+		tok := strings.TrimSpace(string(b))
+		if len(tok) >= 32 {
+			return tok, nil
+		}
+	}
+	tok, err := randomHex(24)
+	if err != nil {
+		return "", err
+	}
+	if err := os.WriteFile(path, []byte(tok+"\n"), 0o600); err != nil {
+		return "", fmt.Errorf("write claim.token: %w", err)
+	}
+	return tok, nil
+}
+
+func randomHex(numBytes int) (string, error) {
+	b := make([]byte, numBytes)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b), nil
+}
+
+func hashPassword(password string) (saltHex, hashHex string, err error) {
+	saltHex, err = randomHex(16)
+	if err != nil {
+		return "", "", err
+	}
+	return saltHex, derivePasswordHex(password, saltHex), nil
+}
+
+// Iterative HMAC-SHA256 key stretching (210,000 rounds, OWASP recommendation for PBKDF2-SHA256,
+// 100% stdlib with zero CGO or offline-build external dependencies).
+func derivePasswordHex(password, saltHex string) string {
+	acc := []byte(saltHex + ":" + password)
+	key := []byte(password)
+	for i := 0; i < 210_000; i++ {
+		mac := hmac.New(sha256.New, key)
+		mac.Write(acc)
+		acc = mac.Sum(acc[:0])
+	}
+	return hex.EncodeToString(acc)
+}
