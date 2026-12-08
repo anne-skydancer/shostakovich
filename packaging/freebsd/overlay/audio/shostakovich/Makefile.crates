@@ -1,0 +1,52 @@
+===>  License GPLv3 accepted by the user
+===>   shostakovich-0.1.0.a2 depends on file: /usr/local/sbin/pkg - found
+===> Fetching all distfiles required by shostakovich-0.1.0.a2 for building
+===>  Extracting for shostakovich-0.1.0.a2
+=> SHA256 Checksum OK for anne-skydancer-shostakovich-v0.1.0-alpha2_GH0.tar.gz.
+===>  Moving crates to /tmp/shost-wrk/repos/shostakovich/packaging/freebsd/overlay/audio/shostakovich/work/shostakovich-0.1.0-alpha2/engine/cargo-crates
+CARGO_CRATES=	autocfg-1.5.1 \
+		bitflags-2.13.2 \
+		bytemuck-1.25.2 \
+		byteorder-1.5.1 \
+		extended-0.1.0 \
+		itoa-1.0.19 \
+		lazy_static-1.5.1 \
+		log-0.4.35 \
+		memchr-2.8.4 \
+		num-complex-0.4.6 \
+		num-integer-0.1.47 \
+		num-traits-0.2.19 \
+		ogg-0.9.2 \
+		oxivorbis-0.1.0 \
+		primal-check-0.3.4 \
+		proc-macro2-1.0.107 \
+		quote-1.0.47 \
+		regex-lite-0.1.9 \
+		rustfft-6.4.1 \
+		rusty_mp3-1.2.5 \
+		serde-1.0.229 \
+		serde_core-1.0.229 \
+		serde_derive-1.0.229 \
+		serde_json-1.0.157 \
+		smallvec-1.16.6 \
+		strength_reduce-0.2.4 \
+		symphonia-0.6.1 \
+		symphonia-bundle-flac-0.6.1 \
+		symphonia-bundle-mp3-0.6.1 \
+		symphonia-codec-aac-0.6.1 \
+		symphonia-codec-adpcm-0.6.1 \
+		symphonia-codec-alac-0.6.1 \
+		symphonia-codec-pcm-0.6.1 \
+		symphonia-codec-vorbis-0.6.1 \
+		symphonia-common-0.6.1 \
+		symphonia-core-0.6.1 \
+		symphonia-format-caf-0.6.1 \
+		symphonia-format-isomp4-0.6.1 \
+		symphonia-format-mkv-0.6.1 \
+		symphonia-format-ogg-0.6.1 \
+		symphonia-format-riff-0.6.1 \
+		symphonia-metadata-0.6.1 \
+		syn-3.0.10 \
+		transpose-0.2.3 \
+		unicode-ident-1.0.27 \
+		zmij-1.0.23
