@@ -5,6 +5,7 @@ package playlist
 import (
 	"fmt"
 	"math/rand"
+	"sort"
 	"strings"
 	"time"
 )
@@ -296,25 +297,16 @@ func isTrackPlayable(trk TrackEntry) bool {
 	return true
 }
 
-// MatchingPlaylistAlbums resolves both dynamic folder Scopes and explicitly curated TrackPaths
-// for `pl` against `cat`, filtering out DRM-encrypted and quarantined clipped files.
+// MatchingPlaylistAlbums resolves either dynamic folder Scopes or a Library Selection List
+// (`TrackPaths`) for `pl` against `cat`, filtering out DRM-encrypted and quarantined clipped files.
+// When `TrackPaths` are used with `ModeAlbumShuffle` or `ModeAlbumSequential`, selected tracks
+// are grouped into their native `AlbumFolder` Broadcast Units (preserving multi-disc ordering and
+// Album-LUFS); in Track modes, exact operator `TrackPaths` sequence is preserved.
 func MatchingPlaylistAlbums(cat LibraryCatalog, pl Playlist) []AlbumFolder {
 	if len(pl.TrackPaths) == 0 {
 		return MatchingAlbums(cat, pl.Scopes)
 	}
 
-	var out []AlbumFolder
-	seenTrackRel := make(map[string]bool)
-	if len(pl.Scopes) > 0 {
-		out = MatchingAlbums(cat, pl.Scopes)
-		for _, alb := range out {
-			for _, t := range alb.Tracks {
-				seenTrackRel[strings.ToLower(t.RelativePath)] = true
-			}
-		}
-	}
-
-	// Index playable tracks by normalized RelativePath so curated TrackPaths preserve exact operator ordering!
 	type indexedTrack struct {
 		alb AlbumFolder
 		trk TrackEntry
@@ -326,6 +318,48 @@ func MatchingPlaylistAlbums(cat LibraryCatalog, pl Playlist) []AlbumFolder {
 				byRel[strings.ToLower(t.RelativePath)] = indexedTrack{alb: alb, trk: t}
 			}
 		}
+	}
+
+	seenTrackRel := make(map[string]bool)
+	if pl.PlayMode == ModeAlbumShuffle || pl.PlayMode == ModeAlbumSequential {
+		var albumOrder []string
+		grouped := make(map[string]*AlbumFolder)
+		for _, rawRel := range pl.TrackPaths {
+			norm := strings.ToLower(strings.Trim(strings.ReplaceAll(strings.TrimSpace(rawRel), "\\", "/"), "/"))
+			if norm == "" || seenTrackRel[norm] {
+				continue
+			}
+			hit, ok := byRel[norm]
+			if !ok {
+				continue
+			}
+			seenTrackRel[norm] = true
+			grp, exists := grouped[hit.alb.AlbumKey]
+			if !exists {
+				albCopy := hit.alb
+				albCopy.Tracks = nil
+				grouped[hit.alb.AlbumKey] = &albCopy
+				albumOrder = append(albumOrder, hit.alb.AlbumKey)
+				grp = &albCopy
+			}
+			grp.Tracks = append(grp.Tracks, hit.trk)
+		}
+		out := make([]AlbumFolder, 0, len(albumOrder))
+		for _, key := range albumOrder {
+			grp := grouped[key]
+			sort.SliceStable(grp.Tracks, func(a, b int) bool {
+				ta, tb := grp.Tracks[a], grp.Tracks[b]
+				if ta.DiscNumber != tb.DiscNumber {
+					return ta.DiscNumber < tb.DiscNumber
+				}
+				if ta.TrackNumber != tb.TrackNumber {
+					return ta.TrackNumber < tb.TrackNumber
+				}
+				return ta.RelativePath < tb.RelativePath
+			})
+			out = append(out, *grp)
+		}
+		return out
 	}
 
 	var curatedTracks []TrackEntry
@@ -343,8 +377,11 @@ func MatchingPlaylistAlbums(cat LibraryCatalog, pl Playlist) []AlbumFolder {
 			curatedTracks = append(curatedTracks, hit.trk)
 		}
 	}
-	if len(curatedTracks) > 0 {
-		out = append(out, AlbumFolder{
+	if len(curatedTracks) == 0 {
+		return nil
+	}
+	return []AlbumFolder{
+		{
 			StorageName:  firstAlb.StorageName,
 			AlbumKey:     fmt.Sprintf("curated:%d:%s", pl.ID, strings.ToLower(pl.Name)),
 			ArtistFolder: firstAlb.ArtistFolder,
@@ -354,9 +391,8 @@ func MatchingPlaylistAlbums(cat LibraryCatalog, pl Playlist) []AlbumFolder {
 			AlbumTitle:   pl.Name,
 			AlbumLUFS:    firstAlb.AlbumLUFS,
 			Tracks:       curatedTracks,
-		})
+		},
 	}
-	return out
 }
 
 // MatchingAlbums filters catalog albums against a playlist's Storage -> Artist -> Album scopes.

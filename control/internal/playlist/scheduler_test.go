@@ -298,3 +298,40 @@ func TestCuratedPlaylistTrackPathsPreservesOperatorProgramOrder(t *testing.T) {
 		t.Fatalf("curated sequence out of order: %+v, %+v", units[1].Tracks[0], units[2].Tracks[0])
 	}
 }
+
+func TestLibrarySelectionListWithRandomAlbumsPreservesDistinctAlbumBroadcastUnits(t *testing.T) {
+	cat := sampleClassicalAndRockCatalog()
+	// Operator ticks two whole albums in the Library Selection List (Mozart Symphony 41 + Verdi Otello)
+	// and chooses Random Albums: they must air as two distinct whole-album Broadcast Units!
+	listAlbums := Playlist{
+		ID:        70,
+		Name:      "Selected Masterworks",
+		IsEnabled: true,
+		PlayMode:  ModeAlbumShuffle,
+		Priority:  80,
+		Weight:    10,
+		TrackPaths: []string{
+			"Mozart/Symphony 41/02 Andante.flac",
+			"Mozart/Symphony 41/01 Allegro.flac",
+			"Verdi/Otello/2 - 01 Ave Maria.flac",
+			"Verdi/Otello/1-01 Esultate.flac",
+		},
+	}
+	now := time.Date(2026, 12, 8, 20, 0, 0, 0, time.UTC)
+	rng := rand.New(rand.NewSource(42))
+	units := PlanBroadcastUnits(cat, []Playlist{listAlbums}, nil, now, "UTC", 2, rng)
+	if len(units) != 2 {
+		t.Fatalf("expected 2 distinct album units, got %d", len(units))
+	}
+	if units[0].AlbumKey == units[1].AlbumKey {
+		t.Fatalf("expected deck cycle across both selected albums, got duplicate %s", units[0].AlbumKey)
+	}
+	for _, u := range units {
+		if len(u.Tracks) != 2 {
+			t.Fatalf("expected 2 ordered tracks in album unit %s, got %+v", u.AlbumKey, u.Tracks)
+		}
+		if u.AlbumKey == "main:Verdi/Otello" && (u.Tracks[0].DiscNumber != 1 || u.Tracks[1].DiscNumber != 2) {
+			t.Fatalf("expected multi-disc ordering preserved inside Otello unit, got %+v", u.Tracks)
+		}
+	}
+}

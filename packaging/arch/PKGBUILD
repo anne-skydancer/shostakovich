@@ -3,7 +3,7 @@
 # Supports Arch Linux, Artix Linux (s6, dinit, OpenRC), and rolling distributions.
 pkgname=shostakovich
 pkgver=0.1.0
-_tagver=0.1.0-r8
+_tagver=0.1.0-r9
 pkgrel=1
 pkgdesc="Native Rust, Go, and Lua 5.4 internet radio broadcasting platform (clean-room GPL-3.0)"
 arch=('x86_64' 'aarch64')
