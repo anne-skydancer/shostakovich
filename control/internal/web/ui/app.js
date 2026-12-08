@@ -70,7 +70,7 @@ const App = {
         display_name: "",
         format: "mp3",
         mp3_encoder: "mp3lame_rs",
-        bitrate_kbps: 192,
+        bitrate_kbps: 320,
         is_default: true,
         is_public: false,
       },
@@ -949,7 +949,19 @@ const App = {
                     <option value="aac_lc">AAC-LC (FFmpeg ADTS)</option>
                   </select>
                 </div>
-                <div><label>Bitrate (kbps)</label><input type="number" v-model="state.mountForm.bitrate_kbps"></div>
+                <div>
+                  <label>Bitrate</label>
+                  <select v-model="state.mountForm.bitrate_kbps">
+                    <option :value="320">320 kbps (Max / Classical Reference)</option>
+                    <option :value="256">256 kbps (High Fidelity)</option>
+                    <option :value="224">224 kbps</option>
+                    <option :value="192">192 kbps (Standard Broadcast)</option>
+                    <option :value="160">160 kbps</option>
+                    <option :value="128">128 kbps (Mobile / Broadband)</option>
+                    <option :value="96">96 kbps (Low Bandwidth)</option>
+                    <option :value="64">64 kbps (Talk / Voice)</option>
+                  </select>
+                </div>
               </div>
               <div class="grid-2">
                 <div v-if="state.mountForm.format==='mp3'">
