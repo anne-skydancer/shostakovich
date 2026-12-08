@@ -141,7 +141,12 @@ func Run(parentCtx context.Context, opts Options) (*Report, error) {
 	workDir := opts.WorkDir
 	cleanupDir := false
 	if workDir == "" {
-		tmp, tmpErr := os.MkdirTemp("", "shostakovich-qualify-*")
+		baseTmp := ""
+		if st, stErr := os.Stat("/tmp"); stErr == nil && st.IsDir() {
+			// Keep Unix Domain Socket paths (`.../run/stations/verdi/engine.sock`) well under FreeBSD's 104-byte SUN_LEN limit.
+			baseTmp = "/tmp"
+		}
+		tmp, tmpErr := os.MkdirTemp(baseTmp, "shq-*")
 		if tmpErr != nil {
 			return nil, tmpErr
 		}
@@ -170,7 +175,11 @@ func Run(parentCtx context.Context, opts Options) (*Report, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open store: %w", err)
 	}
-	claimTok := store.InitialClaimToken()
+	rawClaimTok, err := os.ReadFile(store.ClaimTokenPath())
+	if err != nil {
+		return nil, fmt.Errorf("read claim.token: %w", err)
+	}
+	claimTok := strings.TrimSpace(string(rawClaimTok))
 	if claimTok == "" {
 		return nil, errors.New("expected initial claim token in UNCLAIMED state")
 	}

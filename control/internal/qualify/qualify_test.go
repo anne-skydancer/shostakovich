@@ -12,9 +12,7 @@ func TestPhase6EndToEndMultiDaemonBurnIn(t *testing.T) {
 		t.Skipf("shostakovich-engine binary not built prior to go test (%v)", err)
 	}
 
-	rep, err := Run(context.Background(), Options{
-		WorkDir: t.TempDir(),
-	})
+	rep, err := Run(context.Background(), Options{})
 	if err != nil {
 		t.Fatalf("Phase 6 live qualification failed: %v", err)
 	}
