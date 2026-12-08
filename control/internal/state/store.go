@@ -7,10 +7,12 @@
 package state
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -23,7 +25,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/anne-skydancer/shostakovich/control/internal/db"
 	"github.com/anne-skydancer/shostakovich/control/internal/playlist"
+	"github.com/anne-skydancer/shostakovich/control/internal/storage"
 )
 
 var (
@@ -148,6 +152,11 @@ type persistedStation struct {
 	AdminPassword  string `json:"admin_password"`
 }
 
+type persistedLocation struct {
+	storage.StorageLocation
+	RemoteSecrets *storage.RemoteConfig `json:"remote_secrets,omitempty"`
+}
+
 type persistedData struct {
 	Lifecycle          LifecycleState                   `json:"lifecycle"`
 	ClaimedAt          *time.Time                       `json:"claimed_at,omitempty"`
@@ -156,6 +165,7 @@ type persistedData struct {
 	Users              []User                           `json:"users"`
 	RecoveryCodeHashes []string                         `json:"recovery_code_hashes"`
 	MetadataServices   map[string]MetadataServiceConfig `json:"metadata_services"`
+	StorageLocations   []persistedLocation              `json:"storage_locations,omitempty"`
 	Stations           []persistedStation               `json:"stations"`
 }
 
@@ -163,6 +173,7 @@ type Store struct {
 	mu         sync.RWMutex
 	dataDir    string
 	claimToken string
+	pgConn     *sql.DB
 	data       persistedData
 }
 
@@ -190,6 +201,11 @@ func Open(dataDir string, defaultPublicHost string) (*Store, error) {
 			s.data.Stations[i].Station.IcecastSourcePassword = s.data.Stations[i].SourcePassword
 			s.data.Stations[i].Station.IcecastAdminPassword = s.data.Stations[i].AdminPassword
 		}
+		for i := range s.data.StorageLocations {
+			s.data.StorageLocations[i].StorageLocation.Remote = s.data.StorageLocations[i].RemoteSecrets
+			s.data.StorageLocations[i].StorageLocation.HasRemoteSecrets = s.data.StorageLocations[i].RemoteSecrets != nil
+		}
+		s.ensureDefaultLocationsLocked()
 		if lockExists && s.data.Lifecycle != LifecycleOwned {
 			return nil, ErrSetupLocked
 		}
@@ -229,10 +245,153 @@ func Open(dataDir string, defaultPublicHost string) (*Store, error) {
 		return nil, err
 	}
 	s.claimToken = tok
+	s.ensureDefaultLocationsLocked()
 	if err := s.saveLocked(); err != nil {
 		return nil, err
 	}
 	return s, nil
+}
+
+// AttachPostgres binds an active PostgreSQL connection to Store:
+//   - If PostgreSQL already holds an OWNED lock while local state is UNCLAIMED,
+//     AttachPostgres fails closed (ErrSetupLocked) so wiping disk can never re-open setup.
+//   - If PostgreSQL holds a newer/populated platform document, restores it; otherwise
+//     mirrors current state into PostgreSQL and keeps both synchronized on every save.
+func (s *Store) AttachPostgres(ctx context.Context, conn *sql.DB) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	raw, pgOwned, err := db.LoadPlatformDocument(ctx, conn)
+	if err != nil {
+		return err
+	}
+	if pgOwned && s.data.Lifecycle != LifecycleOwned && len(raw) == 0 {
+		return ErrSetupLocked
+	}
+	if len(raw) > 0 && s.data.Lifecycle == LifecycleUnclaimed {
+		var loaded persistedData
+		if err := json.Unmarshal(raw, &loaded); err == nil && loaded.Lifecycle == LifecycleOwned {
+			s.data = loaded
+			for i := range s.data.Stations {
+				s.data.Stations[i].Station.IcecastSourcePassword = s.data.Stations[i].SourcePassword
+				s.data.Stations[i].Station.IcecastAdminPassword = s.data.Stations[i].AdminPassword
+			}
+			for i := range s.data.StorageLocations {
+				s.data.StorageLocations[i].StorageLocation.Remote = s.data.StorageLocations[i].RemoteSecrets
+				s.data.StorageLocations[i].StorageLocation.HasRemoteSecrets = s.data.StorageLocations[i].RemoteSecrets != nil
+			}
+			s.claimToken = ""
+			_ = os.Remove(filepath.Join(s.dataDir, "claim.token"))
+			_ = os.WriteFile(filepath.Join(s.dataDir, "OWNED.lock"), []byte(time.Now().UTC().Format(time.RFC3339)+"\n"), 0o440)
+		}
+	}
+	s.pgConn = conn
+	return s.saveLocked()
+}
+
+func (s *Store) ensureDefaultLocationsLocked() {
+	if len(s.data.StorageLocations) > 0 {
+		return
+	}
+	ctx := context.Background()
+	defaults := []struct {
+		name    string
+		purpose storage.Purpose
+	}{
+		{"default-media", storage.PurposeMedia},
+		{"default-recordings", storage.PurposeRecordings},
+		{"default-podcasts", storage.PurposePodcasts},
+		{"default-backups", storage.PurposeBackups},
+	}
+	for i, d := range defaults {
+		loc := storage.StorageLocation{
+			ID:        int64(i + 1),
+			Name:      d.name,
+			Purpose:   d.purpose,
+			Backend:   storage.BackendInJail,
+			Access:    storage.AccessManaged,
+			LocalPath: filepath.Join(s.dataDir, "locations", d.name),
+			CreatedAt: time.Now().UTC(),
+		}
+		_ = storage.InitializeLocation(ctx, &loc)
+		s.data.StorageLocations = append(s.data.StorageLocations, persistedLocation{StorageLocation: loc})
+	}
+}
+
+// CreateStorageLocation initializes, verifies (including mount-sentinel or remote connectivity),
+// and persists a named StorageLocation.
+func (s *Store) CreateStorageLocation(ctx context.Context, loc storage.StorageLocation) (*storage.StorageLocation, error) {
+	loc.Name = strings.TrimSpace(loc.Name)
+	if loc.Name == "" {
+		return nil, errors.New("state: storage location name is required")
+	}
+	if loc.Purpose == "" {
+		loc.Purpose = storage.PurposeMedia
+	}
+	if loc.Backend == "" {
+		loc.Backend = storage.BackendInJail
+	}
+	if loc.LocalPath == "" {
+		loc.LocalPath = filepath.Join(s.dataDir, "locations", loc.Name)
+	}
+	if err := storage.InitializeLocation(ctx, &loc); err != nil {
+		return nil, err
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	var maxID int64
+	for _, existing := range s.data.StorageLocations {
+		if strings.EqualFold(existing.Name, loc.Name) {
+			return nil, fmt.Errorf("state: storage location %q already exists", loc.Name)
+		}
+		if existing.ID > maxID {
+			maxID = existing.ID
+		}
+	}
+	loc.ID = maxID + 1
+	loc.HasRemoteSecrets = loc.Remote != nil
+	if loc.CreatedAt.IsZero() {
+		loc.CreatedAt = time.Now().UTC()
+	}
+
+	s.data.StorageLocations = append(s.data.StorageLocations, persistedLocation{
+		StorageLocation: loc,
+		RemoteSecrets:   loc.Remote,
+	})
+	if err := s.saveLocked(); err != nil {
+		return nil, err
+	}
+	out := loc
+	return &out, nil
+}
+
+func (s *Store) ListStorageLocations() []storage.StorageLocation {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	out := make([]storage.StorageLocation, len(s.data.StorageLocations))
+	for i, pl := range s.data.StorageLocations {
+		out[i] = pl.StorageLocation
+	}
+	return out
+}
+
+// VerifyAllStorageLocations checks mount sentinels and remote reachability across all
+// registered StorageLocations, marking unmounted ZFS/bind locations UNAVAILABLE without
+// deleting any catalog or playlist state.
+func (s *Store) VerifyAllStorageLocations(ctx context.Context) []storage.StorageLocation {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	out := make([]storage.StorageLocation, len(s.data.StorageLocations))
+	for i := range s.data.StorageLocations {
+		_ = storage.VerifyLocation(ctx, &s.data.StorageLocations[i].StorageLocation)
+		out[i] = s.data.StorageLocations[i].StorageLocation
+	}
+	_ = s.saveLocked()
+	return out
 }
 
 func (s *Store) IsUnclaimed() bool {
@@ -760,7 +919,17 @@ func (s *Store) saveLocked() error {
 	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
 		return err
 	}
-	return os.Rename(tmp, dst)
+	if err := os.Rename(tmp, dst); err != nil {
+		return err
+	}
+	if s.pgConn != nil {
+		pgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := db.SavePlatformDocument(pgCtx, s.pgConn, raw, s.data.Lifecycle == LifecycleOwned, s.data.PublicHost); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func loadOrCreateClaimToken(path string) (string, error) {

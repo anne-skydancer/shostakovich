@@ -7,12 +7,14 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 
+	"github.com/anne-skydancer/shostakovich/control/internal/db"
 	"github.com/anne-skydancer/shostakovich/control/internal/playlist"
 	"github.com/anne-skydancer/shostakovich/control/internal/runner"
 	"github.com/anne-skydancer/shostakovich/control/internal/state"
@@ -66,6 +68,28 @@ func main() {
 
 	case "queue":
 		runQueueSubcommand(os.Args[2:])
+
+	case "storage":
+		runStorageSubcommand(os.Args[2:])
+
+	case "migrate":
+		fs := flag.NewFlagSet("migrate", flag.ExitOnError)
+		dsn := fs.String("postgres-dsn", os.Getenv("SHOSTAKOVICH_POSTGRES_DSN"), "PostgreSQL DSN")
+		_ = fs.Parse(os.Args[2:])
+		if strings.TrimSpace(*dsn) == "" {
+			fatal(fmt.Errorf("--postgres-dsn (or SHOSTAKOVICH_POSTGRES_DSN) is required"))
+		}
+		ctx := context.Background()
+		conn, err := db.OpenPostgres(ctx, *dsn)
+		if err != nil {
+			fatal(err)
+		}
+		defer conn.Close()
+		applied, err := db.ApplyMigrations(ctx, conn)
+		if err != nil {
+			fatal(err)
+		}
+		fmt.Printf("PostgreSQL schema up to date (newly applied: %d -> %v)\n", len(applied), applied)
 
 	case "metadata":
 		fs := flag.NewFlagSet("metadata", flag.ExitOnError)
@@ -406,6 +430,88 @@ func parseDaysMask(s string) uint8 {
 	return mask
 }
 
+func runStorageSubcommand(args []string) {
+	if len(args) == 0 {
+		fmt.Println("Usage: shostakovich storage <list|create|verify> [flags]")
+		os.Exit(1)
+	}
+	switch args[0] {
+	case "list":
+		fs := flag.NewFlagSet("storage list", flag.ExitOnError)
+		dataDir := fs.String("data-dir", "/var/db/shostakovich", "Data directory")
+		_ = fs.Parse(args[1:])
+		store, err := state.Open(*dataDir, "localhost")
+		if err != nil {
+			fatal(err)
+		}
+		for _, loc := range store.ListStorageLocations() {
+			fmt.Printf("#%d %-20s purpose=%-10s backend=%-14s access=%-18s health=%-11s path=%s\n",
+				loc.ID, loc.Name, loc.Purpose, loc.Backend, loc.Access, loc.Health, loc.LocalPath)
+		}
+
+	case "create":
+		fs := flag.NewFlagSet("storage create", flag.ExitOnError)
+		dataDir := fs.String("data-dir", "/var/db/shostakovich", "Data directory")
+		name := fs.String("name", "", "Unique storage location name (e.g. zfs-classical)")
+		purpose := fs.String("purpose", "media", "Purpose (media, recordings, podcasts, backups)")
+		backend := fs.String("backend", "off_jail_local", "Backend (in_jail, off_jail_local, sftp, webdav)")
+		access := fs.String("access", "managed", "Access mode (managed, existing_readonly, existing_shared_rw)")
+		localPath := fs.String("path", "", "Inside-jail/chroot path or local lookahead cache path")
+		remoteURL := fs.String("remote", "", "Remote WebDAV URL or SFTP host (for sftp/webdav)")
+		remotePort := fs.Int("port", 22, "Remote SFTP port")
+		remoteUser := fs.String("user", "", "Remote SFTP/WebDAV username")
+		remotePass := fs.String("password", "", "Remote SFTP/WebDAV password")
+		remoteBase := fs.String("remote-path", "/", "Remote base folder")
+		hostKey := fs.String("host-key", "", "Pinned SSH host key authorized_keys line (for sftp)")
+		_ = fs.Parse(args[1:])
+
+		store, err := state.Open(*dataDir, "localhost")
+		if err != nil {
+			fatal(err)
+		}
+		var rem *storage.RemoteConfig
+		if *backend == "sftp" || *backend == "webdav" {
+			rem = &storage.RemoteConfig{
+				EndpointOrHost:        *remoteURL,
+				Port:                  *remotePort,
+				Username:              *remoteUser,
+				Password:              *remotePass,
+				RemoteBasePath:        *remoteBase,
+				HostKeyAuthorizedLine: *hostKey,
+			}
+		}
+		loc, err := store.CreateStorageLocation(context.Background(), storage.StorageLocation{
+			Name:      *name,
+			Purpose:   storage.Purpose(*purpose),
+			Backend:   storage.BackendKind(*backend),
+			Access:    storage.AccessMode(*access),
+			LocalPath: *localPath,
+			Remote:    rem,
+		})
+		if err != nil {
+			fatal(err)
+		}
+		fmt.Printf("Created and verified storage location %q (#%d, health=%s, sentinel=%s)\n",
+			loc.Name, loc.ID, loc.Health, loc.SentinelUUID)
+
+	case "verify":
+		fs := flag.NewFlagSet("storage verify", flag.ExitOnError)
+		dataDir := fs.String("data-dir", "/var/db/shostakovich", "Data directory")
+		_ = fs.Parse(args[1:])
+		store, err := state.Open(*dataDir, "localhost")
+		if err != nil {
+			fatal(err)
+		}
+		for _, loc := range store.VerifyAllStorageLocations(context.Background()) {
+			fmt.Printf("%-20s health=%-11s err=%s\n", loc.Name, loc.Health, loc.LastError)
+		}
+
+	default:
+		fmt.Println("Usage: shostakovich storage <list|create|verify> [flags]")
+		os.Exit(1)
+	}
+}
+
 func fatal(err error) {
 	fmt.Fprintf(os.Stderr, "shostakovich error: %v\n", err)
 	os.Exit(1)
@@ -424,6 +530,10 @@ func printUsage() {
 	fmt.Println("  queue next        Queue an album or track after the active Broadcast Unit completes")
 	fmt.Println("  queue skip-track  Skip current track (advances within active album)")
 	fmt.Println("  queue skip-album  Explicitly interrupt active album and advance to next Broadcast Unit")
+	fmt.Println("  storage list      List named Storage Locations and mount-sentinel health")
+	fmt.Println("  storage create    Register and verify an in-jail, off-jail, SFTP, or WebDAV location")
+	fmt.Println("  storage verify    Verify mount sentinels and remote reachability across all locations")
+	fmt.Println("  migrate           Apply embedded PostgreSQL schema migrations")
 	fmt.Println("  metadata          List opt-in MusicBrainz, GnuDB, and Last.fm status (off by default)")
 	fmt.Println("  storage-example   Print sample FreeBSD ZFS off-jail preparation commands")
 	fmt.Println("  version           Print version information")

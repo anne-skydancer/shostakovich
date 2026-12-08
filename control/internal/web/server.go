@@ -19,6 +19,7 @@ import (
 	"github.com/anne-skydancer/shostakovich/control/internal/playlist"
 	"github.com/anne-skydancer/shostakovich/control/internal/runner"
 	"github.com/anne-skydancer/shostakovich/control/internal/state"
+	"github.com/anne-skydancer/shostakovich/control/internal/storage"
 )
 
 type Server struct {
@@ -44,6 +45,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/v1/auth/login", s.handleLogin)
 	mux.HandleFunc("/api/v1/stations", s.handleStations)
 	mux.HandleFunc("/api/v1/stations/", s.handleStationSubroutes)
+	mux.HandleFunc("/api/v1/storage-locations", s.handleStorageLocations)
+	mux.HandleFunc("/api/v1/storage-locations/verify", s.handleStorageLocationsVerify)
+	mux.HandleFunc("/api/v1/storage-locations/host-commands", s.handleStorageHostCommands)
 	mux.HandleFunc("/api/v1/settings/metadata-services", s.handleMetadataServices)
 	mux.HandleFunc("/", s.handleIndex)
 	return mux
@@ -343,6 +347,81 @@ func (s *Server) handleStationSubroutes(w http.ResponseWriter, r *http.Request) 
 	default:
 		http.NotFound(w, r)
 	}
+}
+
+func (s *Server) handleStorageLocations(w http.ResponseWriter, r *http.Request) {
+	if !s.requireSession(w, r) {
+		return
+	}
+	switch r.Method {
+	case http.MethodGet:
+		writeJSON(w, http.StatusOK, s.store.ListStorageLocations())
+
+	case http.MethodPost:
+		var req struct {
+			Name         string                `json:"name"`
+			Purpose      storage.Purpose       `json:"purpose"`
+			Backend      storage.BackendKind   `json:"backend_kind"`
+			Access       storage.AccessMode    `json:"access_mode"`
+			LocalPath    string                `json:"local_path"`
+			HostPathHint string                `json:"host_path_hint"`
+			HostOS       storage.HostOS        `json:"host_fs_kind"`
+			QuotaBytes   int64                 `json:"quota_bytes"`
+			Remote       *storage.RemoteConfig `json:"remote,omitempty"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+			return
+		}
+		created, err := s.store.CreateStorageLocation(r.Context(), storage.StorageLocation{
+			Name:         req.Name,
+			Purpose:      req.Purpose,
+			Backend:      req.Backend,
+			Access:       req.Access,
+			LocalPath:    req.LocalPath,
+			HostPathHint: req.HostPathHint,
+			HostOS:       req.HostOS,
+			QuotaBytes:   req.QuotaBytes,
+			Remote:       req.Remote,
+		})
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusCreated, created)
+
+	default:
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	}
+}
+
+func (s *Server) handleStorageLocationsVerify(w http.ResponseWriter, r *http.Request) {
+	if !s.requireSession(w, r) {
+		return
+	}
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	writeJSON(w, http.StatusOK, s.store.VerifyAllStorageLocations(r.Context()))
+}
+
+func (s *Server) handleStorageHostCommands(w http.ResponseWriter, r *http.Request) {
+	if !s.requireSession(w, r) {
+		return
+	}
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req storage.OffJailRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{
+		"commands": storage.RenderHostSetupCommands(req),
+	})
 }
 
 func (s *Server) handleMetadataServices(w http.ResponseWriter, r *http.Request) {

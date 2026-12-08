@@ -1,6 +1,6 @@
 PORTNAME=	shostakovich
 DISTVERSIONPREFIX=	v
-DISTVERSION=	0.1.0-alpha3
+DISTVERSION=	0.1.0-alpha4
 CATEGORIES=	audio www
 
 MAINTAINER=	anne@skydancerfamily.net
@@ -13,7 +13,7 @@ LICENSE_FILE=	${WRKSRC}/LICENSE
 RUN_DEPENDS=	icecast:audio/icecast \
 		nginx:www/nginx
 
-USES=		cargo go:1.24+,no_targets
+USES=		cargo go:1.26+,no_targets
 CARGO_SRC_SUBDIR=	engine
 CARGO_BUILD=	no
 CARGO_INSTALL=	no
@@ -44,7 +44,7 @@ PGSQL_VARS=		WANT_PGSQL=server
 
 GO_ENV+=	GOTOOLCHAIN=local \
 		GOPROXY=off \
-		GOFLAGS="-mod=readonly" \
+		GOFLAGS="-mod=vendor" \
 		GOCACHE=${WRKDIR}/go-cache \
 		GOPATH=${WRKDIR}/gopath
 
@@ -55,11 +55,13 @@ do-build:
 		${CARGO_BUILD_ARGS}
 	${MKDIR} ${WRKDIR}/bin
 	cd ${WRKSRC}/control && ${SETENV} ${MAKE_ENV} ${GO_ENV} GO111MODULE=on \
-		${GO_CMD} build ${GO_BUILDFLAGS} -mod=readonly -o ${WRKDIR}/bin/shostakovich-control ./cmd/shostakovich-control
+		${GO_CMD} build ${GO_BUILDFLAGS} -mod=vendor -o ${WRKDIR}/bin/shostakovich-control ./cmd/shostakovich-control
 	cd ${WRKSRC}/control && ${SETENV} ${MAKE_ENV} ${GO_ENV} GO111MODULE=on \
-		${GO_CMD} build ${GO_BUILDFLAGS} -mod=readonly -o ${WRKDIR}/bin/shostakovich-runner ./cmd/shostakovich-runner
+		${GO_CMD} build ${GO_BUILDFLAGS} -mod=vendor -o ${WRKDIR}/bin/shostakovich-runner ./cmd/shostakovich-runner
 	cd ${WRKSRC}/control && ${SETENV} ${MAKE_ENV} ${GO_ENV} GO111MODULE=on \
-		${GO_CMD} build ${GO_BUILDFLAGS} -mod=readonly -o ${WRKDIR}/bin/shostakovich ./cmd/shostakovich
+		${GO_CMD} build ${GO_BUILDFLAGS} -mod=vendor -o ${WRKDIR}/bin/shostakovich-nginx-reload ./cmd/shostakovich-nginx-reload
+	cd ${WRKSRC}/control && ${SETENV} ${MAKE_ENV} ${GO_ENV} GO111MODULE=on \
+		${GO_CMD} build ${GO_BUILDFLAGS} -mod=vendor -o ${WRKDIR}/bin/shostakovich ./cmd/shostakovich
 
 post-build: do-test
 
@@ -69,7 +71,7 @@ do-test:
 		--offline \
 		${CARGO_TEST_ARGS}
 	cd ${WRKSRC}/control && ${SETENV} ${MAKE_ENV} ${GO_ENV} GO111MODULE=on \
-		${GO_CMD} test -v ${GO_TESTFLAGS} -mod=readonly ./...
+		${GO_CMD} test -v ${GO_TESTFLAGS} -mod=vendor ./...
 
 do-install:
 	${INSTALL_PROGRAM} ${CARGO_TARGET_DIR}/release/shostakovich-engine \
@@ -78,6 +80,8 @@ do-install:
 		${STAGEDIR}${PREFIX}/bin/shostakovich-control
 	${INSTALL_PROGRAM} ${WRKDIR}/bin/shostakovich-runner \
 		${STAGEDIR}${PREFIX}/bin/shostakovich-runner
+	${INSTALL_PROGRAM} ${WRKDIR}/bin/shostakovich-nginx-reload \
+		${STAGEDIR}${PREFIX}/bin/shostakovich-nginx-reload
 	${INSTALL_PROGRAM} ${WRKDIR}/bin/shostakovich \
 		${STAGEDIR}${PREFIX}/bin/shostakovich
 	${MKDIR} ${STAGEDIR}${DATADIR}/migrations \

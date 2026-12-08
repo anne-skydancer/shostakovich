@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/anne-skydancer/shostakovich/control/internal/runner"
+	"github.com/anne-skydancer/shostakovich/control/internal/sandbox"
 )
 
 const version = "0.1.0"
@@ -30,6 +31,8 @@ func main() {
 		fmt.Printf("shostakovich-runner %s (GPL-3.0-only)\n", version)
 		os.Exit(0)
 	}
+
+	_ = sandbox.ApplySelfSandbox(sandbox.Policy{})
 
 	sup := runner.NewSupervisor(runner.Config{
 		RuntimeDir: *runtimeDir,

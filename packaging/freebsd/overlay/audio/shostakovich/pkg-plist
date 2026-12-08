@@ -1,6 +1,7 @@
 bin/shostakovich
 bin/shostakovich-control
 bin/shostakovich-engine
+bin/shostakovich-nginx-reload
 bin/shostakovich-runner
 %%DATADIR%%/migrations/0001_initial_schema.sql
 %%DATADIR%%/migrations/0002_broadcast_unit_playlists.sql
