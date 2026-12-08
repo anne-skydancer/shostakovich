@@ -845,11 +845,9 @@ func (s *Store) CreateStation(in CreateStationInput) (*Station, error) {
 
 	defaultMode := playlist.ModeTrackShuffle
 	defaultMP3Encoder := "rusty_mp3"
-	defaultMP3Label := "192 kbps MP3 (rusty_mp3)"
 	if preset == "classical" {
 		defaultMode = playlist.ModeAlbumShuffle
 		defaultMP3Encoder = "mp3lame_rs"
-		defaultMP3Label = "192 kbps MP3 (mp3lame-rs Classical)"
 	}
 
 	st := Station{
@@ -881,7 +879,7 @@ func (s *Store) CreateStation(in CreateStationInput) (*Station, error) {
 		Mounts: []MountConfig{
 			{
 				MountPath:    "/radio.mp3",
-				DisplayName:  defaultMP3Label,
+				DisplayName:  "192 kbps MP3",
 				Format:       "mp3",
 				MP3Encoder:   defaultMP3Encoder,
 				BitrateKbps:  192,
@@ -1577,9 +1575,14 @@ func (s *Store) UpsertMount(stationSlug string, m MountConfig) (*Station, error)
 	}
 	m.DisplayName = strings.TrimSpace(m.DisplayName)
 	if m.DisplayName == "" {
-		if m.Format == "mp3" {
-			m.DisplayName = fmt.Sprintf("%d kbps MP3 (%s)", m.BitrateKbps, m.MP3Encoder)
-		} else {
+		switch m.Format {
+		case "mp3":
+			m.DisplayName = fmt.Sprintf("%d kbps MP3", m.BitrateKbps)
+		case "ogg_vorbis":
+			m.DisplayName = fmt.Sprintf("%d kbps Ogg Vorbis", m.BitrateKbps)
+		case "aac_lc":
+			m.DisplayName = fmt.Sprintf("%d kbps AAC", m.BitrateKbps)
+		default:
 			m.DisplayName = fmt.Sprintf("%d kbps %s", m.BitrateKbps, m.Format)
 		}
 	}

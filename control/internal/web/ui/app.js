@@ -650,7 +650,7 @@ const App = {
       <header class="topbar">
         <div class="brand">
           <span>Shostakovich</span>
-          <span class="badge ok">GPL-3.0 Clean-Room</span>
+          <span class="badge ok">Broadcast Studio</span>
         </div>
         <div class="row" v-if="state.authedUser && state.stations.length">
           <span class="muted">Active Station:</span>
@@ -895,10 +895,10 @@ const App = {
             </div>
           </section>
 
-          <!-- 4. OPEN BROADCAST DSP, LIVE DJ & LUA 5.4 -->
+          <!-- 4. BROADCAST DSP, LIVE DJ & AUTOMATION HOOKS -->
           <section v-if="state.activeTab==='dsp' && currentStation">
             <div class="card">
-              <h2>Open Broadcast Audio Processor (Stereo Tool Replacement)</h2>
+              <h2>Broadcast Audio Processor</h2>
               <div class="grid-2">
                 <div>
                   <label>Station DSP Chain</label>
@@ -918,22 +918,23 @@ const App = {
             </div>
 
             <div class="card">
-              <h3>Stream Mounts &amp; Pure-Rust MP3 Encoder Choice</h3>
+              <h3>Stream Mounts &amp; MP3 Psychoacoustic Profile</h3>
               <p class="muted">
-                Choose per MP3 mount between <code>mp3lame-rs</code> (LAME 3.100 psychoacoustic model — superior tonal clarity &amp; transient control for classical/opera)
-                and <code>rusty_mp3</code> (2x faster encode CPU — well-suited for general pop/rock/talk). Ogg Vorbis mounts use <code>oxivorbis</code> (<code>libvorbis 1.3.7</code>).
+                For MP3 streams, choose between <strong>Classical &amp; Acoustic Reference</strong> (tonality-adaptive masking &amp; short-block transient control for piano, vocals, and orchestra)
+                and <strong>General Music / Fast</strong> (low-CPU encoder for pop, rock, and talk).
               </p>
               <table>
-                <thead><tr><th>Mount Path</th><th>Display Name</th><th>Codec / Encoder</th><th>Bitrate</th></tr></thead>
+                <thead><tr><th>Mount Path</th><th>Display Name</th><th>Format / Profile</th><th>Bitrate</th></tr></thead>
                 <tbody>
                   <tr v-for="m in currentStation.mounts" :key="m.mount_path">
                     <td><code>{{ m.mount_path }}</code> <span class="badge ok" v-if="m.is_default">default</span></td>
                     <td>{{ m.display_name }}</td>
                     <td>
-                      <code>{{ m.format }}</code>
-                      <span class="badge ok" v-if="m.format==='mp3' && m.mp3_encoder==='mp3lame_rs'">mp3lame-rs (Classical)</span>
-                      <span class="badge" v-else-if="m.format==='mp3'">rusty_mp3 (General/Fast)</span>
-                      <span class="badge ok" v-else-if="m.format==='ogg_vorbis'">oxivorbis</span>
+                      <span v-if="m.format==='mp3'">MP3</span>
+                      <span v-else-if="m.format==='ogg_vorbis'">Ogg Vorbis</span>
+                      <span v-else>AAC-LC</span>
+                      <span class="badge ok" v-if="m.format==='mp3' && m.mp3_encoder==='mp3lame_rs'">Classical Reference</span>
+                      <span class="badge" v-else-if="m.format==='mp3'">General / Fast</span>
                     </td>
                     <td>{{ m.bitrate_kbps }} kbps</td>
                   </tr>
@@ -942,17 +943,17 @@ const App = {
               <div class="grid-3" style="margin-top:0.8rem">
                 <div><label>Mount Path</label><input type="text" v-model="state.mountForm.mount_path" placeholder="/classical.mp3"></div>
                 <div>
-                  <label>Codec</label>
+                  <label>Audio Format</label>
                   <select v-model="state.mountForm.format">
-                    <option value="mp3">MP3 (Pure Rust)</option>
-                    <option value="ogg_vorbis">Ogg Vorbis (oxivorbis)</option>
-                    <option value="aac_lc">AAC-LC (FFmpeg ADTS)</option>
+                    <option value="mp3">MP3</option>
+                    <option value="ogg_vorbis">Ogg Vorbis</option>
+                    <option value="aac_lc">AAC-LC</option>
                   </select>
                 </div>
                 <div>
                   <label>Bitrate</label>
                   <select v-model="state.mountForm.bitrate_kbps">
-                    <option :value="320">320 kbps (Max / Classical Reference)</option>
+                    <option :value="320">320 kbps (Max / Archival)</option>
                     <option :value="256">256 kbps (High Fidelity)</option>
                     <option :value="224">224 kbps</option>
                     <option :value="192">192 kbps (Standard Broadcast)</option>
@@ -965,13 +966,13 @@ const App = {
               </div>
               <div class="grid-2">
                 <div v-if="state.mountForm.format==='mp3'">
-                  <label>MP3 Encoder Engine</label>
+                  <label>MP3 Psychoacoustic Profile</label>
                   <select v-model="state.mountForm.mp3_encoder">
-                    <option value="mp3lame_rs">mp3lame-rs — Classical &amp; Orchestral Reference (libmp3lame 3.100)</option>
-                    <option value="rusty_mp3">rusty_mp3 — Fast General Music</option>
+                    <option value="mp3lame_rs">Classical &amp; Acoustic Reference (Tonal &amp; Transient Precision)</option>
+                    <option value="rusty_mp3">General Music / Fast (Low CPU)</option>
                   </select>
                 </div>
-                <div><label>Display Label (optional)</label><input type="text" v-model="state.mountForm.display_name" placeholder="192 kbps Classical MP3"></div>
+                <div><label>Listener Display Label (optional)</label><input type="text" v-model="state.mountForm.display_name" placeholder="320 kbps MP3"></div>
               </div>
               <button class="btn primary" @click="saveMount">Add / Update Stream Mount</button>
             </div>
@@ -1006,7 +1007,7 @@ const App = {
             </div>
 
             <div class="card">
-              <h3>Sandboxed Lua 5.4 Scripting Hooks (Liquidsoap Replacement)</h3>
+              <h3>Station Automation Scripting Hooks (Lua 5.4)</h3>
               <div class="grid-2">
                 <div>
                   <label>Hook Slot</label>
