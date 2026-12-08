@@ -1253,6 +1253,38 @@ const App = {
       }
     }
 
+    function hasHLSBitrate(st, kbps) {
+      return (st?.hls_variants || []).some((v) => Number(v.bitrate_kbps) === kbps);
+    }
+
+    async function saveHLSSettings(st, nextEnable, toggleKbps) {
+      if (!st) return;
+      const enable = nextEnable !== undefined ? !!nextEnable : !!st.enable_hls;
+      let bitrates = (st.hls_variants || []).map((v) => Number(v.bitrate_kbps)).filter(Boolean);
+      if (!bitrates.length) bitrates = [128];
+      if (toggleKbps) {
+        if (bitrates.includes(toggleKbps)) {
+          if (bitrates.length > 1) bitrates = bitrates.filter((b) => b !== toggleKbps);
+        } else {
+          bitrates.push(toggleKbps);
+        }
+      }
+      try {
+        await api(`/api/v1/stations/${st.slug}/hls`, {
+          method: "POST",
+          body: JSON.stringify({
+            enable_hls: enable,
+            hls_segment_length_sec: Number(st.hls_segment_length_sec) || 4,
+            bitrates_kbps: bitrates,
+          }),
+        });
+        notifyOk(`${enable ? "Enabled" : "Disabled"} HTTP Live Streaming (HLS) for ${st.name}.`);
+        await refreshAll();
+      } catch (e) {
+        notifyErr(e.message);
+      }
+    }
+
     async function savePodcastConfig() {
       const st = currentStation.value;
       if (!st) return;
@@ -1346,6 +1378,8 @@ const App = {
       createUser,
       saveDSP,
       saveMount,
+      hasHLSBitrate,
+      saveHLSSettings,
       saveDJ,
       saveLua,
       generateHostCommands,
@@ -2200,6 +2234,41 @@ const App = {
                 <div><label>Listener Display Label (optional)</label><input type="text" v-model="state.mountForm.display_name" placeholder="320 kbps MP3"></div>
               </div>
               <button class="btn primary" @click="saveMount">Add / Update Stream Mount</button>
+            </div>
+
+            <div class="card">
+              <div class="between">
+                <div>
+                  <h3>HTTP Live Streaming (HLS)</h3>
+                  <p class="muted" style="margin:0">
+                    Independent adaptive segmented stream served statically via <code>nginx</code> at <code>/{{ currentStation.slug }}/hls/live.m3u8</code>.
+                  </p>
+                </div>
+                <button class="btn" :class="currentStation.enable_hls ? 'danger' : 'primary'" @click="saveHLSSettings(currentStation, !currentStation.enable_hls)">
+                  {{ currentStation.enable_hls ? 'Turn Off HLS Stream' : 'Turn On HLS Stream' }}
+                </button>
+              </div>
+              <div v-if="currentStation.enable_hls" style="margin-top:0.9rem;padding:0.85rem;border:1px solid var(--border);border-radius:6px;background:var(--bg)">
+                <div class="grid-2">
+                  <div>
+                    <label>Segment Length (seconds)</label>
+                    <select v-model="currentStation.hls_segment_length_sec" @change="saveHLSSettings(currentStation, true)" style="margin:0">
+                      <option :value="2">2 seconds</option>
+                      <option :value="4">4 seconds (Recommended)</option>
+                      <option :value="6">6 seconds</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label>Adaptive Bitrate Variants</label>
+                    <div class="row">
+                      <label v-for="kbps in [256, 192, 128, 64]" :key="kbps" style="display:inline-flex;align-items:center;gap:0.35rem;padding:0.35rem 0.65rem;border:1px solid var(--border);border-radius:6px;background:var(--panel);color:var(--text);margin:0;cursor:pointer">
+                        <input type="checkbox" :checked="hasHLSBitrate(currentStation, kbps)" @change="saveHLSSettings(currentStation, true, kbps)">
+                        <span>{{ kbps }} kbps</span>
+                      </label>
+                    </div>
+                  </div>
+                </div>
+              </div>
             </div>
 
             <div class="card">

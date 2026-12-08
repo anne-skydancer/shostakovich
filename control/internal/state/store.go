@@ -1240,6 +1240,61 @@ func (s *Store) UpdateBroadcastSettings(stationSlug, dspPreset string, shareEnco
 	return &stCopy, nil
 }
 
+// SetHLSSettings toggles HTTP Live Streaming (HLS) ON or OFF on an existing station and updates
+// its segment length and adaptive bitrate variants dynamically.
+func (s *Store) SetHLSSettings(stationSlug string, enableHLS bool, segmentLenSec uint16, bitratesKbps []uint32) (*Station, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	idx := s.findStationIndexLocked(stationSlug)
+	if idx < 0 {
+		return nil, ErrStationNotFound
+	}
+	st := &s.data.Stations[idx].Station
+	st.EnableHLS = enableHLS
+	if segmentLenSec >= 1 && segmentLenSec <= 30 {
+		st.HLSSegmentLengthSec = segmentLenSec
+	} else if st.HLSSegmentLengthSec == 0 {
+		st.HLSSegmentLengthSec = 4
+	}
+	if st.HLSSegmentsInPlaylist == 0 {
+		st.HLSSegmentsInPlaylist = 5
+	}
+	if st.HLSSegmentsOverhead == 0 {
+		st.HLSSegmentsOverhead = 2
+	}
+
+	if len(bitratesKbps) > 0 {
+		seen := make(map[uint32]bool)
+		var vars []HLSVariantConfig
+		for _, br := range bitratesKbps {
+			if br < 32 || br > 320 || seen[br] {
+				continue
+			}
+			seen[br] = true
+			vars = append(vars, HLSVariantConfig{
+				Name:        fmt.Sprintf("aac_%d", br),
+				BitrateKbps: br,
+			})
+		}
+		if len(vars) > 0 {
+			sort.Slice(vars, func(i, j int) bool { return vars[i].BitrateKbps > vars[j].BitrateKbps })
+			st.HLSVariants = vars
+		}
+	}
+	if st.EnableHLS && len(st.HLSVariants) == 0 {
+		st.HLSVariants = []HLSVariantConfig{
+			{Name: "aac_128", BitrateKbps: 128},
+		}
+	}
+
+	if err := s.saveLocked(); err != nil {
+		return nil, err
+	}
+	stCopy := *st
+	return &stCopy, nil
+}
+
 // ApplyLibraryAnalysisReport ingests the JSON report produced by
 // `shostakovich-engine --analyze-library <media-dir>`, preserving existing
 // clipped_play_count counters across re-scans.

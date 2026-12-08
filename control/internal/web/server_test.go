@@ -211,6 +211,23 @@ func TestEndToEndSetupDisarmLoginAndStationCreation(t *testing.T) {
 		"dj_crossfade_ms": 1500,
 	}, http.StatusOK)
 
+	// Verify live HLS stream ON/OFF toggle & variant ladder update
+	doAuthedPost("/api/v1/stations/leningrad/hls", map[string]any{
+		"enable_hls":             false,
+		"hls_segment_length_sec": 4,
+	}, http.StatusOK)
+	if stAfterOff, _ := st.GetStation("leningrad"); stAfterOff.EnableHLS {
+		t.Fatal("expected EnableHLS=false after toggling HLS off")
+	}
+	doAuthedPost("/api/v1/stations/leningrad/hls", map[string]any{
+		"enable_hls":             true,
+		"hls_segment_length_sec": 4,
+		"bitrates_kbps":          []uint32{256, 128},
+	}, http.StatusOK)
+	if stAfterOn, _ := st.GetStation("leningrad"); !stAfterOn.EnableHLS || len(stAfterOn.HLSVariants) != 2 {
+		t.Fatalf("expected EnableHLS=true with 2 HLS variants after toggling HLS on, got %+v", stAfterOn)
+	}
+
 	// Simulate BS.1770 engine report flagging Queen/Innuendo as clipped
 	_, clippedN, _, err := st.ApplyLibraryAnalysisReport("leningrad", []byte(`{
 		"albums": [

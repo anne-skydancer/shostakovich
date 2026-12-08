@@ -584,6 +584,31 @@ func (s *Server) handleStationSubroutes(w http.ResponseWriter, r *http.Request) 
 		}
 		writeJSON(w, http.StatusOK, st)
 
+	case "hls":
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		var req struct {
+			EnableHLS           bool     `json:"enable_hls"`
+			HLSSegmentLengthSec uint16   `json:"hls_segment_length_sec"`
+			BitratesKbps        []uint32 `json:"bitrates_kbps"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+			return
+		}
+		st, err := s.store.SetHLSSettings(slug, req.EnableHLS, req.HLSSegmentLengthSec, req.BitratesKbps)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		if err := MaterializeAndPushStation(s.store, *st, s.runtimeDir); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, st)
+
 	case "quarantined-media":
 		if r.Method != http.MethodGet {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
