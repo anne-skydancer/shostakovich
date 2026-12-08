@@ -375,8 +375,8 @@ func runPlaylistSubcommand(args []string) {
 			fatal(err)
 		}
 		for _, pl := range st.Playlists {
-			fmt.Printf("#%d %-26s mode=%-16s prio=%-3d weight=%-3d pause=%dms schedules=%d\n",
-				pl.ID, pl.Name, pl.PlayMode, pl.Priority, pl.Weight, pl.InterAlbumPauseMs, len(pl.Schedules))
+			fmt.Printf("#%d %-26s enabled=%-5v mode=%-16s prio=%-3d weight=%-3d schedules=%d\n",
+				pl.ID, pl.Name, pl.IsEnabled, pl.PlayMode, pl.Priority, pl.Weight, len(pl.Schedules))
 		}
 
 	case "create":

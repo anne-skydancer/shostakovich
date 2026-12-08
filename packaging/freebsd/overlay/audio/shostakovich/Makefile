@@ -24,7 +24,7 @@ CGO_ENABLED=	0
 USE_GITHUB=	yes
 GH_ACCOUNT=	anne-skydancer
 GH_PROJECT=	shostakovich
-GH_TAGNAME=	v0.1.0-r4
+GH_TAGNAME=	v0.1.0-r5
 
 UID_FILES=	${PORTSDIR}/UIDs ${.CURDIR}/../../UIDs
 GID_FILES=	${PORTSDIR}/GIDs ${.CURDIR}/../../GIDs
@@ -101,6 +101,8 @@ do-install:
 		${STAGEDIR}${DATADIR}/migrations/0004_pure_random_cues_podcasts_webdj.sql
 	${INSTALL_DATA} ${WRKSRC}/control/migrations/0005_mp3_encoder_choice.sql \
 		${STAGEDIR}${DATADIR}/migrations/0005_mp3_encoder_choice.sql
+	${INSTALL_DATA} ${WRKSRC}/control/migrations/0006_media_library_and_curated_playlists.sql \
+		${STAGEDIR}${DATADIR}/migrations/0006_media_library_and_curated_playlists.sql
 	${INSTALL_SCRIPT} ${WRKSRC}/packaging/freebsd/vnet-jail-bootstrap.sh \
 		${STAGEDIR}${DATADIR}/freebsd/vnet-jail-bootstrap.sh
 	${INSTALL_DATA} ${WRKSRC}/packaging/nginx/station-vhost.conf.tmpl \

@@ -268,3 +268,32 @@ func TestRandomTracksEnforcesDeckCycleAndNeverRepeatsBackToBack(t *testing.T) {
 		t.Fatalf("expected full 10-track deck cycle before any repeat, got %d distinct tracks", len(firstCycle))
 	}
 }
+
+func TestCuratedPlaylistTrackPathsPreservesOperatorProgramOrder(t *testing.T) {
+	cat := sampleClassicalAndRockCatalog()
+	curated := Playlist{
+		ID:        60,
+		Name:      "Evening Concert Program",
+		IsEnabled: true,
+		PlayMode:  ModeTrackSequential,
+		Priority:  95,
+		Weight:    10,
+		TrackPaths: []string{
+			"Queen/Innuendo/01 - Innuendo.flac",
+			"Verdi/Aida/1-01 Prelude.flac",
+			"Verdi/Rigoletto/1-01 Preludio.flac",
+		},
+	}
+
+	now := time.Date(2026, 12, 8, 20, 0, 0, 0, time.UTC)
+	units := PlanBroadcastUnits(cat, []Playlist{curated}, nil, now, "UTC", 3, nil)
+	if len(units) != 3 {
+		t.Fatalf("expected 3 curated units, got %d", len(units))
+	}
+	if units[0].Tracks[0].Title != "01 - Innuendo" && units[0].Tracks[0].Artist != "Queen" {
+		t.Fatalf("unexpected 1st curated track: %+v", units[0].Tracks[0])
+	}
+	if !strings.Contains(units[1].Tracks[0].FilePath, "Aida") || !strings.Contains(units[2].Tracks[0].FilePath, "Rigoletto") {
+		t.Fatalf("curated sequence out of order: %+v, %+v", units[1].Tracks[0], units[2].Tracks[0])
+	}
+}

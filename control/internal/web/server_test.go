@@ -299,6 +299,28 @@ func TestEndToEndSetupDisarmLoginAndStationCreation(t *testing.T) {
 		"weight":     10,
 	}, http.StatusCreated)
 
+	// 10b. Verify Media Library operations (mkdir, metadata override, curated playlist add-items, toggle, delete)
+	doAuthedPost("/api/v1/stations/leningrad/files/mkdir", map[string]any{
+		"relative_path": "Shostakovich/Quartets",
+	}, http.StatusCreated)
+	doAuthedPost("/api/v1/stations/leningrad/media-metadata", map[string]any{
+		"relative_path": "Queen/Innuendo/01 - Innuendo.flac",
+		"title":         "Innuendo (Remastered)",
+		"artist":        "Queen",
+		"album":         "Innuendo",
+	}, http.StatusOK)
+	doAuthedPost("/api/v1/stations/leningrad/playlists/add-items", map[string]any{
+		"playlist_id": 2,
+		"track_paths": []string{"Queen/Innuendo/01 - Innuendo.flac"},
+	}, http.StatusOK)
+	doAuthedPost("/api/v1/stations/leningrad/playlists/toggle", map[string]any{
+		"id":         2,
+		"is_enabled": false,
+	}, http.StatusOK)
+	doAuthedPost("/api/v1/stations/leningrad/playlists/delete", map[string]any{
+		"id": 2,
+	}, http.StatusOK)
+
 	// Stage a recorded live broadcast MP3 in RecordingsDir and publish it to the station's RSS 2.0 podcast feed
 	updatedStation, _ := st.GetStation("leningrad")
 	_ = os.WriteFile(filepath.Join(updatedStation.RecordingsDir, "live-1796700000-anne.mp3"), []byte("recorded-mp3-data"), 0o640)

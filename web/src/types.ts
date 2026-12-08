@@ -47,6 +47,7 @@ export interface Playlist {
   avoid_same_artist_minutes: number;
   avoid_same_composer: boolean;
   scopes?: PlaylistScope[];
+  track_paths?: string[];
   schedules?: ScheduleRule[];
 }
 

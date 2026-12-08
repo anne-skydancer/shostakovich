@@ -9,6 +9,7 @@ bin/shostakovich-runner
 %%DATADIR%%/migrations/0003_unified_sftp_rbac_and_ops.sql
 %%DATADIR%%/migrations/0004_pure_random_cues_podcasts_webdj.sql
 %%DATADIR%%/migrations/0005_mp3_encoder_choice.sql
+%%DATADIR%%/migrations/0006_media_library_and_curated_playlists.sql
 %%DATADIR%%/nginx/station-vhost.conf.tmpl
 %%DATADIR%%/nginx/stream-dj-sni.conf.tmpl
 @dir(shostakovich,shostakovich,0750) /var/db/shostakovich

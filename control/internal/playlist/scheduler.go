@@ -69,6 +69,9 @@ type Playlist struct {
 	AvoidSameArtistMinutes     int             `json:"avoid_same_artist_minutes"`
 	AvoidSameComposer          bool            `json:"avoid_same_composer"`
 	Scopes                     []PlaylistScope `json:"scopes,omitempty"`
+	// TrackPaths lists explicitly curated track relative paths (e.g. "Verdi/Aida/1-01 Prelude.flac")
+	// in operator-defined sequence. Can be used standalone for hand-curated shows or combined with Scopes.
+	TrackPaths                 []string        `json:"track_paths,omitempty"`
 	Schedules                  []ScheduleRule  `json:"schedules,omitempty"`
 	SequentialCursor           int             `json:"sequential_cursor,omitempty"`
 }
@@ -283,6 +286,79 @@ func IsPlaylistActiveAt(pl Playlist, now time.Time, loc *time.Location) bool {
 	return false
 }
 
+func isTrackPlayable(trk TrackEntry) bool {
+	if trk.IsEncrypted {
+		return false
+	}
+	if trk.IsClipped && trk.ClippedPlayCount >= 2 {
+		return false
+	}
+	return true
+}
+
+// MatchingPlaylistAlbums resolves both dynamic folder Scopes and explicitly curated TrackPaths
+// for `pl` against `cat`, filtering out DRM-encrypted and quarantined clipped files.
+func MatchingPlaylistAlbums(cat LibraryCatalog, pl Playlist) []AlbumFolder {
+	if len(pl.TrackPaths) == 0 {
+		return MatchingAlbums(cat, pl.Scopes)
+	}
+
+	var out []AlbumFolder
+	seenTrackRel := make(map[string]bool)
+	if len(pl.Scopes) > 0 {
+		out = MatchingAlbums(cat, pl.Scopes)
+		for _, alb := range out {
+			for _, t := range alb.Tracks {
+				seenTrackRel[strings.ToLower(t.RelativePath)] = true
+			}
+		}
+	}
+
+	// Index playable tracks by normalized RelativePath so curated TrackPaths preserve exact operator ordering!
+	type indexedTrack struct {
+		alb AlbumFolder
+		trk TrackEntry
+	}
+	byRel := make(map[string]indexedTrack)
+	for _, alb := range cat.Albums {
+		for _, t := range alb.Tracks {
+			if isTrackPlayable(t) {
+				byRel[strings.ToLower(t.RelativePath)] = indexedTrack{alb: alb, trk: t}
+			}
+		}
+	}
+
+	var curatedTracks []TrackEntry
+	var firstAlb AlbumFolder
+	for _, rawRel := range pl.TrackPaths {
+		norm := strings.ToLower(strings.Trim(strings.ReplaceAll(strings.TrimSpace(rawRel), "\\", "/"), "/"))
+		if norm == "" || seenTrackRel[norm] {
+			continue
+		}
+		if hit, ok := byRel[norm]; ok {
+			seenTrackRel[norm] = true
+			if len(curatedTracks) == 0 {
+				firstAlb = hit.alb
+			}
+			curatedTracks = append(curatedTracks, hit.trk)
+		}
+	}
+	if len(curatedTracks) > 0 {
+		out = append(out, AlbumFolder{
+			StorageName:  firstAlb.StorageName,
+			AlbumKey:     fmt.Sprintf("curated:%d:%s", pl.ID, strings.ToLower(pl.Name)),
+			ArtistFolder: firstAlb.ArtistFolder,
+			AlbumFolder:  pl.Name,
+			Artist:       firstAlb.Artist,
+			Composer:     firstAlb.Composer,
+			Album:        pl.Name,
+			AlbumLUFS:    firstAlb.AlbumLUFS,
+			Tracks:       curatedTracks,
+		})
+	}
+	return out
+}
+
 // MatchingAlbums filters catalog albums against a playlist's Storage -> Artist -> Album scopes.
 func MatchingAlbums(cat LibraryCatalog, scopes []PlaylistScope) []AlbumFolder {
 	var includes, excludes []PlaylistScope
@@ -415,7 +491,7 @@ func PlanBroadcastUnits(
 			if pl.IsJingle || !IsPlaylistActiveAt(pl, simNow, loc) {
 				continue
 			}
-			albs := MatchingAlbums(cat, pl.Scopes)
+			albs := MatchingPlaylistAlbums(cat, pl)
 			if len(albs) == 0 {
 				continue
 			}
@@ -492,7 +568,7 @@ func PlanBroadcastUnits(
 					every = 4
 				}
 				if nonJingleUnitsEmitted%every == 0 {
-					jalbs := MatchingAlbums(cat, jpl.Scopes)
+					jalbs := MatchingPlaylistAlbums(cat, *jpl)
 					if len(jalbs) > 0 {
 						junit, jdur := selectNextUnitFromPlaylist(jpl, jalbs, simHistory, simNow, rng)
 						if len(junit.Tracks) > 0 {

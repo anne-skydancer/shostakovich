@@ -135,6 +135,12 @@ type MediaAnalysisEntry struct {
 	CueInFrames48k      *uint64  `json:"cue_in_frames_48k,omitempty"`
 	CueOutFrames48k     *uint64  `json:"cue_out_frames_48k,omitempty"`
 	CrossfadeMs         *uint32  `json:"crossfade_ms,omitempty"`
+	OverrideTitle       string   `json:"override_title,omitempty"`
+	OverrideArtist      string   `json:"override_artist,omitempty"`
+	OverrideAlbum       string   `json:"override_album,omitempty"`
+	OverrideComposer    string   `json:"override_composer,omitempty"`
+	OverrideDiscNumber  *uint16  `json:"override_disc_number,omitempty"`
+	OverrideTrackNumber *uint32  `json:"override_track_number,omitempty"`
 }
 
 type QueuedTrack struct {
@@ -1068,11 +1074,39 @@ func scanAndOverlayCatalog(st Station) playlist.LibraryCatalog {
 				trk.CueInFrames48k = m.CueInFrames48k
 				trk.CueOutFrames48k = m.CueOutFrames48k
 				trk.CrossfadeMs = m.CrossfadeMs
+				if m.OverrideTitle != "" {
+					trk.Title = m.OverrideTitle
+				}
+				if m.OverrideArtist != "" {
+					trk.Artist = m.OverrideArtist
+				}
+				if m.OverrideAlbum != "" {
+					trk.Album = m.OverrideAlbum
+				}
+				if m.OverrideComposer != "" {
+					trk.Composer = m.OverrideComposer
+				}
+				if m.OverrideDiscNumber != nil && *m.OverrideDiscNumber > 0 {
+					trk.DiscNumber = *m.OverrideDiscNumber
+				}
+				if m.OverrideTrackNumber != nil && *m.OverrideTrackNumber > 0 {
+					trk.TrackNumber = *m.OverrideTrackNumber
+				}
 				if cat.Albums[i].AlbumLUFS == nil && m.AlbumIntegratedLUFS != nil {
 					cat.Albums[i].AlbumLUFS = m.AlbumIntegratedLUFS
 				}
 			}
 		}
+		sort.SliceStable(cat.Albums[i].Tracks, func(a, b int) bool {
+			ta, tb := cat.Albums[i].Tracks[a], cat.Albums[i].Tracks[b]
+			if ta.DiscNumber != tb.DiscNumber {
+				return ta.DiscNumber < tb.DiscNumber
+			}
+			if ta.TrackNumber != tb.TrackNumber {
+				return ta.TrackNumber < tb.TrackNumber
+			}
+			return ta.RelativePath < tb.RelativePath
+		})
 	}
 	return cat
 }
@@ -1683,6 +1717,315 @@ func (s *Store) UpsertPlaylist(stationSlug string, pl playlist.Playlist) (*playl
 	stCopy := *st
 	plCopy := pl
 	return &plCopy, &stCopy, nil
+}
+
+// DeletePlaylist removes a playlist by ID from a station (refusing only if id <= 0).
+func (s *Store) DeletePlaylist(stationSlug string, playlistID int64) (*Station, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	idx := s.findStationIndexLocked(stationSlug)
+	if idx < 0 {
+		return nil, ErrStationNotFound
+	}
+	st := &s.data.Stations[idx].Station
+	kept := make([]playlist.Playlist, 0, len(st.Playlists))
+	removed := false
+	for _, p := range st.Playlists {
+		if p.ID == playlistID {
+			removed = true
+			continue
+		}
+		kept = append(kept, p)
+	}
+	if !removed {
+		return nil, errors.New("state: playlist not found")
+	}
+	st.Playlists = kept
+	if err := s.saveLocked(); err != nil {
+		return nil, err
+	}
+	stCopy := *st
+	return &stCopy, nil
+}
+
+// SetPlaylistEnabled toggles `IsEnabled` on an existing playlist by ID.
+func (s *Store) SetPlaylistEnabled(stationSlug string, playlistID int64, enabled bool) (*playlist.Playlist, *Station, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	idx := s.findStationIndexLocked(stationSlug)
+	if idx < 0 {
+		return nil, nil, ErrStationNotFound
+	}
+	st := &s.data.Stations[idx].Station
+	for i := range st.Playlists {
+		if st.Playlists[i].ID == playlistID {
+			st.Playlists[i].IsEnabled = enabled
+			if err := s.saveLocked(); err != nil {
+				return nil, nil, err
+			}
+			plCopy := st.Playlists[i]
+			stCopy := *st
+			return &plCopy, &stCopy, nil
+		}
+	}
+	return nil, nil, errors.New("state: playlist not found")
+}
+
+// AddItemsToPlaylist appends deduplicated folder Scopes and/or curated TrackPaths to a station playlist.
+func (s *Store) AddItemsToPlaylist(
+	stationSlug string,
+	playlistID int64,
+	scopes []playlist.PlaylistScope,
+	trackPaths []string,
+) (*playlist.Playlist, *Station, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	idx := s.findStationIndexLocked(stationSlug)
+	if idx < 0 {
+		return nil, nil, ErrStationNotFound
+	}
+	st := &s.data.Stations[idx].Station
+	target := -1
+	for i := range st.Playlists {
+		if st.Playlists[i].ID == playlistID {
+			target = i
+			break
+		}
+	}
+	if target < 0 {
+		return nil, nil, errors.New("state: playlist not found")
+	}
+	pl := &st.Playlists[target]
+
+	for _, sc := range scopes {
+		sc.ArtistFolder = strings.Trim(strings.ReplaceAll(strings.TrimSpace(sc.ArtistFolder), "\\", "/"), "/")
+		sc.AlbumFolder = strings.Trim(strings.ReplaceAll(strings.TrimSpace(sc.AlbumFolder), "\\", "/"), "/")
+		if sc.ArtistFolder == "" && sc.AlbumFolder == "" && sc.StorageName == "" {
+			continue
+		}
+		dup := false
+		for _, ex := range pl.Scopes {
+			if strings.EqualFold(ex.StorageName, sc.StorageName) &&
+				strings.EqualFold(ex.ArtistFolder, sc.ArtistFolder) &&
+				strings.EqualFold(ex.AlbumFolder, sc.AlbumFolder) &&
+				ex.IsExclude == sc.IsExclude {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			pl.Scopes = append(pl.Scopes, sc)
+		}
+	}
+
+	existingTracks := make(map[string]bool, len(pl.TrackPaths))
+	for _, tp := range pl.TrackPaths {
+		existingTracks[strings.ToLower(tp)] = true
+	}
+	for _, rawRel := range trackPaths {
+		clean := strings.Trim(strings.ReplaceAll(strings.TrimSpace(rawRel), "\\", "/"), "/")
+		if clean == "" || existingTracks[strings.ToLower(clean)] {
+			continue
+		}
+		existingTracks[strings.ToLower(clean)] = true
+		pl.TrackPaths = append(pl.TrackPaths, clean)
+	}
+
+	if err := s.saveLocked(); err != nil {
+		return nil, nil, err
+	}
+	plCopy := *pl
+	stCopy := *st
+	return &plCopy, &stCopy, nil
+}
+
+// MediaMetadataInput specifies non-destructive library tag & track/disc ordering overrides.
+type MediaMetadataInput struct {
+	RelativePath string  `json:"relative_path"`
+	Title        string  `json:"title"`
+	Artist       string  `json:"artist"`
+	Album        string  `json:"album"`
+	Composer     string  `json:"composer"`
+	DiscNumber   *uint16 `json:"disc_number,omitempty"`
+	TrackNumber  *uint32 `json:"track_number,omitempty"`
+}
+
+// SetMediaMetadataOverlay stores non-destructive tag & disc/track number overrides for a library file
+// (preserving read-only ZFS/host master audio files untouched on disk).
+func (s *Store) SetMediaMetadataOverlay(stationSlug string, in MediaMetadataInput) (*Station, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	idx := s.findStationIndexLocked(stationSlug)
+	if idx < 0 {
+		return nil, ErrStationNotFound
+	}
+	cleanRel := strings.Trim(strings.ReplaceAll(strings.TrimSpace(in.RelativePath), "\\", "/"), "/")
+	if cleanRel == "" || strings.Contains(cleanRel, "..") {
+		return nil, errors.New("state: invalid relative_path")
+	}
+	st := &s.data.Stations[idx].Station
+	if st.MediaAnalysis == nil {
+		st.MediaAnalysis = make(map[string]MediaAnalysisEntry)
+	}
+	entry := st.MediaAnalysis[cleanRel]
+	entry.RelativePath = cleanRel
+	entry.OverrideTitle = strings.TrimSpace(in.Title)
+	entry.OverrideArtist = strings.TrimSpace(in.Artist)
+	entry.OverrideAlbum = strings.TrimSpace(in.Album)
+	entry.OverrideComposer = strings.TrimSpace(in.Composer)
+	entry.OverrideDiscNumber = in.DiscNumber
+	entry.OverrideTrackNumber = in.TrackNumber
+	st.MediaAnalysis[cleanRel] = entry
+
+	if err := s.saveLocked(); err != nil {
+		return nil, err
+	}
+	stCopy := *st
+	return &stCopy, nil
+}
+
+func resolveConfinedMediaPath(mediaRoot, relativePath string) (cleanSlash string, absTarget string, err error) {
+	raw := strings.TrimLeft(strings.ReplaceAll(strings.TrimSpace(relativePath), "\\", "/"), "/")
+	if raw == "" {
+		return "", "", errors.New("state: empty relative media path")
+	}
+	cleanLocal := filepath.Clean(filepath.FromSlash(raw))
+	if cleanLocal == "." || strings.HasPrefix(cleanLocal, "..") || filepath.IsAbs(cleanLocal) {
+		return "", "", errors.New("state: media path escapes station root")
+	}
+	if strings.EqualFold(filepath.Base(cleanLocal), ".shostakovich-sentinel") {
+		return "", "", errors.New("state: refusing to touch storage mount sentinel")
+	}
+	rootClean := filepath.Clean(mediaRoot)
+	target := filepath.Join(rootClean, cleanLocal)
+	if !strings.HasPrefix(target, rootClean+string(os.PathSeparator)) {
+		return "", "", errors.New("state: media path escapes station root")
+	}
+	return filepath.ToSlash(cleanLocal), target, nil
+}
+
+// ResolveStationMediaFile validates confinement and returns the absolute on-disk path of an existing track.
+func (s *Store) ResolveStationMediaFile(stationSlug, relativePath string) (string, error) {
+	st, err := s.GetStation(stationSlug)
+	if err != nil {
+		return "", err
+	}
+	_, absPath, err := resolveConfinedMediaPath(st.MediaDir, relativePath)
+	if err != nil {
+		return "", err
+	}
+	info, err := os.Stat(absPath)
+	if err != nil || info.IsDir() {
+		return "", errors.New("state: media file not found")
+	}
+	return absPath, nil
+}
+
+// CreateMediaFolder creates an `Artist` or `Artist/Album` folder confinement-safely inside the station's MediaDir.
+func (s *Store) CreateMediaFolder(stationSlug, relativeDir string) (string, error) {
+	st, err := s.GetStation(stationSlug)
+	if err != nil {
+		return "", err
+	}
+	cleanSlash, absPath, err := resolveConfinedMediaPath(st.MediaDir, relativeDir)
+	if err != nil {
+		return "", err
+	}
+	if err := os.MkdirAll(absPath, 0o750); err != nil {
+		return "", err
+	}
+	return cleanSlash, nil
+}
+
+// RenameMediaPath renames or moves a file or folder inside the station's MediaDir and updates any
+// cached loudness/cue overlays and curated playlist TrackPaths referencing it.
+func (s *Store) RenameMediaPath(stationSlug, oldRel, newRel string) (*Station, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	idx := s.findStationIndexLocked(stationSlug)
+	if idx < 0 {
+		return nil, ErrStationNotFound
+	}
+	st := &s.data.Stations[idx].Station
+	oldSlash, oldAbs, err := resolveConfinedMediaPath(st.MediaDir, oldRel)
+	if err != nil {
+		return nil, err
+	}
+	newSlash, newAbs, err := resolveConfinedMediaPath(st.MediaDir, newRel)
+	if err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(filepath.Dir(newAbs), 0o750); err != nil {
+		return nil, err
+	}
+	if err := os.Rename(oldAbs, newAbs); err != nil {
+		return nil, err
+	}
+
+	if st.MediaAnalysis != nil {
+		if m, ok := st.MediaAnalysis[oldSlash]; ok {
+			delete(st.MediaAnalysis, oldSlash)
+			m.RelativePath = newSlash
+			st.MediaAnalysis[newSlash] = m
+		}
+	}
+	for i := range st.Playlists {
+		for j, tp := range st.Playlists[i].TrackPaths {
+			if strings.EqualFold(tp, oldSlash) {
+				st.Playlists[i].TrackPaths[j] = newSlash
+			}
+		}
+	}
+	if err := s.saveLocked(); err != nil {
+		return nil, err
+	}
+	stCopy := *st
+	return &stCopy, nil
+}
+
+// DeleteMediaPath deletes a file or folder confinement-safely inside the station's MediaDir
+// and prunes any curated playlist references to it.
+func (s *Store) DeleteMediaPath(stationSlug, relPath string) (*Station, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	idx := s.findStationIndexLocked(stationSlug)
+	if idx < 0 {
+		return nil, ErrStationNotFound
+	}
+	st := &s.data.Stations[idx].Station
+	cleanSlash, absPath, err := resolveConfinedMediaPath(st.MediaDir, relPath)
+	if err != nil {
+		return nil, err
+	}
+	if err := os.RemoveAll(absPath); err != nil {
+		return nil, err
+	}
+	if st.MediaAnalysis != nil {
+		delete(st.MediaAnalysis, cleanSlash)
+	}
+	prefixLower := strings.ToLower(cleanSlash) + "/"
+	for i := range st.Playlists {
+		var kept []string
+		for _, tp := range st.Playlists[i].TrackPaths {
+			low := strings.ToLower(tp)
+			if low == strings.ToLower(cleanSlash) || strings.HasPrefix(low, prefixLower) {
+				continue
+			}
+			kept = append(kept, tp)
+		}
+		st.Playlists[i].TrackPaths = kept
+	}
+	if err := s.saveLocked(); err != nil {
+		return nil, err
+	}
+	stCopy := *st
+	return &stCopy, nil
 }
 
 // BuildManualUnit resolves an operator "Queue Next" request for either a whole album folder

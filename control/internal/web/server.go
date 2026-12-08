@@ -322,6 +322,78 @@ func (s *Server) handleStationSubroutes(w http.ResponseWriter, r *http.Request) 
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		}
 
+	case "playlists/delete":
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		var req struct {
+			ID int64 `json:"id"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+			return
+		}
+		st, err := s.store.DeletePlaylist(slug, req.ID)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		if err := MaterializeAndPushStation(s.store, *st, s.runtimeDir); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"deleted": true, "id": req.ID})
+
+	case "playlists/toggle":
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		var req struct {
+			ID        int64 `json:"id"`
+			IsEnabled bool  `json:"is_enabled"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+			return
+		}
+		saved, st, err := s.store.SetPlaylistEnabled(slug, req.ID, req.IsEnabled)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		if err := MaterializeAndPushStation(s.store, *st, s.runtimeDir); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, saved)
+
+	case "playlists/add-items":
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		var req struct {
+			PlaylistID int64                    `json:"playlist_id"`
+			Scopes     []playlist.PlaylistScope `json:"scopes"`
+			TrackPaths []string                 `json:"track_paths"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+			return
+		}
+		saved, st, err := s.store.AddItemsToPlaylist(slug, req.PlaylistID, req.Scopes, req.TrackPaths)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		if err := MaterializeAndPushStation(s.store, *st, s.runtimeDir); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, saved)
+
 	case "queue-next":
 		if r.Method != http.MethodPost {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -560,6 +632,96 @@ func (s *Server) handleStationSubroutes(w http.ResponseWriter, r *http.Request) 
 			"uploaded_count": len(savedPaths),
 			"paths":          savedPaths,
 		})
+
+	case "files/mkdir":
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		var req struct {
+			RelativePath string `json:"relative_path"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+			return
+		}
+		created, err := s.store.CreateMediaFolder(slug, req.RelativePath)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusCreated, map[string]any{"created": created})
+
+	case "files/rename":
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		var req struct {
+			OldPath string `json:"old_path"`
+			NewPath string `json:"new_path"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+			return
+		}
+		st, err := s.store.RenameMediaPath(slug, req.OldPath, req.NewPath)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		_ = MaterializeAndPushStation(s.store, *st, s.runtimeDir)
+		writeJSON(w, http.StatusOK, map[string]any{"renamed": true, "new_path": req.NewPath})
+
+	case "files/delete":
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		var req struct {
+			RelativePath string `json:"relative_path"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+			return
+		}
+		st, err := s.store.DeleteMediaPath(slug, req.RelativePath)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		_ = MaterializeAndPushStation(s.store, *st, s.runtimeDir)
+		writeJSON(w, http.StatusOK, map[string]any{"deleted": true, "relative_path": req.RelativePath})
+
+	case "files/stream":
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		absTrack, err := s.store.ResolveStationMediaFile(slug, r.URL.Query().Get("path"))
+		if err != nil {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+			return
+		}
+		http.ServeFile(w, r, absTrack)
+
+	case "media-metadata":
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		var req state.MediaMetadataInput
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+			return
+		}
+		st, err := s.store.SetMediaMetadataOverlay(slug, req)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		_ = MaterializeAndPushStation(s.store, *st, s.runtimeDir)
+		writeJSON(w, http.StatusOK, map[string]any{"saved": true, "relative_path": req.RelativePath})
 
 	case "analyze":
 		if r.Method != http.MethodPost {
