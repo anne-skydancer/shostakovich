@@ -1,33 +1,56 @@
 ===>  License GPLv3 accepted by the user
-===>   shostakovich-0.1.0.a2 depends on file: /usr/local/sbin/pkg - found
-===> Fetching all distfiles required by shostakovich-0.1.0.a2 for building
-===>  Extracting for shostakovich-0.1.0.a2
-=> SHA256 Checksum OK for anne-skydancer-shostakovich-v0.1.0-alpha2_GH0.tar.gz.
-===>  Moving crates to /tmp/shost-wrk/repos/shostakovich/packaging/freebsd/overlay/audio/shostakovich/work/shostakovich-0.1.0-alpha2/engine/cargo-crates
+===>   shostakovich-0.1.0.a5 depends on file: /usr/local/sbin/pkg - found
+===> Fetching all distfiles required by shostakovich-0.1.0.a5 for building
+===>  Extracting for shostakovich-0.1.0.a5
+=> SHA256 Checksum OK for anne-skydancer-shostakovich-v0.1.0-alpha5_GH0.tar.gz.
+===>  Moving crates to /tmp/shost-wrk/repos/shostakovich/packaging/freebsd/overlay/audio/shostakovich/work/shostakovich-0.1.0-alpha5/engine/cargo-crates
 CARGO_CRATES=	autocfg-1.5.1 \
 		bitflags-2.13.2 \
+		bstr-1.14.0 \
 		bytemuck-1.25.2 \
 		byteorder-1.5.1 \
+		cc-1.13.0 \
+		cfg-if-1.0.5 \
+		either-1.19.0 \
+		env_home-0.1.0 \
+		errno-0.3.15 \
 		extended-0.1.0 \
+		find-msvc-tools-0.1.17 \
 		itoa-1.0.19 \
 		lazy_static-1.5.1 \
+		libc-0.2.191 \
+		linux-raw-sys-0.12.1 \
+		lock_api-0.4.14 \
 		log-0.4.35 \
+		lua-src-547.0.0 \
+		luajit-src-210.5.12+a4f56a4 \
 		memchr-2.8.4 \
+		mlua-0.10.5 \
+		mlua-sys-0.6.8 \
 		num-complex-0.4.6 \
 		num-integer-0.1.47 \
 		num-traits-0.2.19 \
 		ogg-0.9.2 \
 		oxivorbis-0.1.0 \
+		parking_lot-0.12.5 \
+		parking_lot_core-0.9.12 \
+		pkg-config-0.3.34 \
 		primal-check-0.3.4 \
 		proc-macro2-1.0.107 \
 		quote-1.0.47 \
+		redox_syscall-0.5.18 \
 		regex-lite-0.1.9 \
+		rustc-hash-2.1.4 \
 		rustfft-6.4.1 \
+		rustix-1.1.6 \
+		rustversion-1.0.23 \
 		rusty_mp3-1.2.5 \
+		scopeguard-1.2.0 \
 		serde-1.0.229 \
 		serde_core-1.0.229 \
 		serde_derive-1.0.229 \
 		serde_json-1.0.157 \
+		shlex-2.0.1 \
 		smallvec-1.16.6 \
 		strength_reduce-0.2.4 \
 		symphonia-0.6.1 \
@@ -49,4 +72,8 @@ CARGO_CRATES=	autocfg-1.5.1 \
 		syn-3.0.10 \
 		transpose-0.2.3 \
 		unicode-ident-1.0.27 \
+		which-7.0.3 \
+		windows-link-0.2.1 \
+		windows-sys-0.61.2 \
+		winsafe-0.0.19 \
 		zmij-1.0.23
