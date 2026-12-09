@@ -39,6 +39,7 @@ func main() {
 	runtimeDir := flag.String("runtime-dir", "/var/run/shostakovich", "Runtime socket, HLS, and Icecast config directory")
 	publicHost := flag.String("public-host", "localhost", "Default public hostname for initial setup")
 	showVersion := flag.Bool("version", false, "Print version and exit")
+	maxUploadMB := flag.Int64("max-upload-mb", web.DefaultMaxUploadBytes>>20, "Largest media upload accepted in one web request, in MiB")
 	flag.Parse()
 
 	if *showVersion {
@@ -128,6 +129,7 @@ func main() {
 	}
 
 	webSrv := web.NewServer(store, *runtimeDir)
+	webSrv.SetMaxUploadBytes(*maxUploadMB << 20)
 	// Web uploads trigger scans whether or not SFTP is enabled.
 	webSrv.SetMediaChangedHook(enqueueScan)
 
@@ -174,6 +176,10 @@ func main() {
 		Addr:              *listenAddr,
 		Handler:           webSrv.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
+		// Body read deadlines are set per route (uploads get longer);
+		// WriteTimeout stays unset because the WebDJ WebSocket is long-lived.
+		IdleTimeout:    120 * time.Second,
+		MaxHeaderBytes: 64 << 10,
 	}
 
 	go func() {

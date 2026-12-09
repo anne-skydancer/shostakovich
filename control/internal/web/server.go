@@ -41,14 +41,16 @@ type Server struct {
 	onMediaChanged func(stationSlug string)
 	sessionsMu     sync.RWMutex
 	sessions       map[string]int64 // session token -> user ID
+	maxUploadBytes int64
 }
 
 func NewServer(store *state.Store, runtimeDir string) *Server {
 	return &Server{
-		store:      store,
-		runtimeDir: runtimeDir,
-		sftpInfo:   SFTPEndpointInfo{Enabled: false, Port: 2022},
-		sessions:   make(map[string]int64),
+		store:          store,
+		runtimeDir:     runtimeDir,
+		sftpInfo:       SFTPEndpointInfo{Enabled: false, Port: 2022},
+		sessions:       make(map[string]int64),
+		maxUploadBytes: DefaultMaxUploadBytes,
 	}
 }
 
@@ -83,7 +85,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/v1/ops/import-dry-run", s.handleImportDryRun)
 	mux.HandleFunc("/api/v1/system/edge", s.handleEdgeStatus)
 	mux.HandleFunc("/", s.handleIndex)
-	return mux
+	return s.limitRequests(mux)
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
