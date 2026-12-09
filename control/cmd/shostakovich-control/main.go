@@ -117,11 +117,19 @@ func main() {
 	})
 	go worker.RunLoop(ctx, 500*time.Millisecond)
 
+	// One pending scan per station: bursts of uploads (an album over SFTP
+	// closes one file per track) coalesce into a single scan that starts a
+	// few seconds after the last change.
 	enqueueScan := func(stationSlug string) {
-		_, _ = jobBackend.Enqueue(ctx, "default", db.JobKindLibraryScan, map[string]string{"station": stationSlug}, time.Now().UTC(), 3)
+		if _, err := jobBackend.EnqueueCoalesced(ctx, "default", db.JobKindLibraryScan,
+			map[string]string{"station": stationSlug}, time.Now().UTC().Add(5*time.Second), 3); err != nil {
+			fmt.Fprintf(os.Stderr, "warning: queue library scan for %s: %v\n", stationSlug, err)
+		}
 	}
 
 	webSrv := web.NewServer(store, *runtimeDir)
+	// Web uploads trigger scans whether or not SFTP is enabled.
+	webSrv.SetMediaChangedHook(enqueueScan)
 
 	// Embedded unified-account SFTP server (normal Shostakovich user account + per-user `can_use_sftp` toggle)
 	if *sftpListen != "" {
@@ -144,7 +152,7 @@ func main() {
 				Enabled: true,
 				Port:    sftpPort,
 				HostKey: sftpSrv.HostAuthorizedKeyLine(),
-			}, enqueueScan)
+			})
 
 			go func() {
 				fmt.Printf("Embedded unified-account SFTP server listening on %s (hostkey: %s)\n",

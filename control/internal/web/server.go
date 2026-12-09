@@ -51,8 +51,15 @@ func NewServer(store *state.Store, runtimeDir string) *Server {
 	}
 }
 
-func (s *Server) ConfigureSFTPInfo(info SFTPEndpointInfo, onMediaChanged func(stationSlug string)) {
+// ConfigureSFTPInfo publishes the SFTP endpoint details shown in the UI.
+func (s *Server) ConfigureSFTPInfo(info SFTPEndpointInfo) {
 	s.sftpInfo = info
+}
+
+// SetMediaChangedHook registers the callback run after media is uploaded
+// through the web UI (normally: queue a library scan). It is independent of
+// SFTP, so uploads air even when SFTP is disabled or failed to start.
+func (s *Server) SetMediaChangedHook(onMediaChanged func(stationSlug string)) {
 	s.onMediaChanged = onMediaChanged
 }
 

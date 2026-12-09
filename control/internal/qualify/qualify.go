@@ -423,7 +423,7 @@ func Run(parentCtx context.Context, opts Options) (*Report, error) {
 		Enabled: true,
 		Port:    int(sftpPort),
 		HostKey: sftpSrv.HostAuthorizedKeyLine(),
-	}, nil)
+	})
 
 	// Launch real `shostakovich-engine` process!
 	snapPath := filepath.Join(stDir, "snapshot.json")
