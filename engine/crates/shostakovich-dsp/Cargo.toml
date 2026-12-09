@@ -7,3 +7,6 @@ description = "48 kHz f32 broadcast DSP, stereo resampling, album-level gain, an
 
 [dependencies]
 serde = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

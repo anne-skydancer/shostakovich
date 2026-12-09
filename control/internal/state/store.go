@@ -522,6 +522,11 @@ func (s *Store) ClaimInitialOwner(
 	if strings.TrimSpace(email) == "" || len(password) < 10 {
 		return nil, errors.New("state: email required and password must be at least 10 characters")
 	}
+	if strings.TrimSpace(publicHost) != "" {
+		if err := ValidatePublicHost(publicHost); err != nil {
+			return nil, err
+		}
+	}
 
 	saltHex, hashHex, err := hashPassword(password)
 	if err != nil {
@@ -836,9 +841,15 @@ func (s *Store) CreateStation(in CreateStationInput) (*Station, error) {
 	if preset == "" {
 		preset = "classical"
 	}
+	if err := ValidateDSPPreset(preset); err != nil {
+		return nil, err
+	}
 	tz := in.Timezone
 	if tz == "" {
 		tz = "UTC"
+	}
+	if err := ValidateTimezone(tz); err != nil {
+		return nil, err
 	}
 	name := strings.TrimSpace(in.Name)
 	if name == "" {
@@ -1224,12 +1235,10 @@ func (s *Store) UpdateBroadcastSettings(stationSlug, dspPreset string, shareEnco
 	}
 	st := &s.data.Stations[idx].Station
 	if dspPreset != "" {
-		switch dspPreset {
-		case "classical", "general_radio", "talk_podcast", "custom":
-			st.DSPPreset = dspPreset
-		default:
-			return nil, fmt.Errorf("state: unknown dsp_preset %q", dspPreset)
+		if err := ValidateDSPPreset(dspPreset); err != nil {
+			return nil, err
 		}
+		st.DSPPreset = dspPreset
 	}
 	st.ShareEncoders = shareEncoders
 	st.RecordLiveDJ = recordLiveDJ

@@ -9,6 +9,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -128,6 +129,10 @@ func (s *Server) handleSetupClaim(w http.ResponseWriter, r *http.Request) {
 	}
 
 	codes, err := s.store.ClaimInitialOwner(req.ClaimToken, false, req.Email, req.DisplayName, req.Password, req.PublicHost)
+	if errors.Is(err, state.ErrInvalidPublicHost) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
 	if err != nil {
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": err.Error()})
 		return
