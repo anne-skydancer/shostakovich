@@ -81,6 +81,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/v1/storage-locations/host-commands", s.handleStorageHostCommands)
 	mux.HandleFunc("/api/v1/settings/metadata-services", s.handleMetadataServices)
 	mux.HandleFunc("/api/v1/ops/import-dry-run", s.handleImportDryRun)
+	mux.HandleFunc("/api/v1/system/edge", s.handleEdgeStatus)
 	mux.HandleFunc("/", s.handleIndex)
 	return mux
 }
@@ -1244,10 +1245,36 @@ func MaterializeStationArtifacts(store *state.Store, st state.Station, runtimeDi
 	if err != nil {
 		return err
 	}
-	if err := edge.WriteAtomicFile(filepath.Join(runtimeDir, "nginx", "shostakovich.conf"), []byte(ngxConf), 0o644); err != nil {
+	if err := edge.WriteAtomicFile(filepath.Join(runtimeDir, "nginx", edge.CandidateConfName), []byte(ngxConf), 0o644); err != nil {
 		return fmt.Errorf("write nginx conf: %w", err)
 	}
+	// Ask the root-owned shostakovich-nginx-reload service to install and
+	// reload it; the outcome appears in <runtime>/nginx/reload.status.
+	if err := edge.RequestNginxReload(runtimeDir); err != nil {
+		return fmt.Errorf("request nginx reload: %w", err)
+	}
 	return nil
+}
+
+// handleEdgeStatus reports the outcome of the last nginx reload, so the UI
+// can show whether new stations are actually being served.
+func (s *Server) handleEdgeStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	if !s.requireSession(w, r) {
+		return
+	}
+	st := edge.ReadReloadStatus(s.runtimeDir)
+	if st == nil {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"nginx_reload": nil,
+			"hint":         "no reload has completed yet; check that the shostakovich nginx reload service is running",
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"nginx_reload": st})
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {

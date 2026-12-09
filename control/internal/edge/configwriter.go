@@ -117,7 +117,15 @@ server {
 
     # Portless plain-HTTP Icecast streams for external players/devices:
     # http://{{$.PublicHost}}/{{.Slug}}/stream/radio.mp3
+    # Icecast's admin pages and source (PUT/SOURCE) endpoints stay on loopback.
+    location ^~ /{{.Slug}}/stream/admin {
+        return 403;
+    }
+
     location /{{.Slug}}/stream/ {
+        limit_except GET HEAD {
+            deny all;
+        }
         proxy_pass http://127.0.0.1:{{.IcecastLoopbackPort}}/;
         proxy_http_version 1.1;
         proxy_buffering off;
@@ -194,7 +202,15 @@ server {
     ssl_certificate_key {{.TLSKeyPath}};
 {{- range .Stations }}
 
+    # Icecast's admin pages and source (PUT/SOURCE) endpoints stay on loopback.
+    location ^~ /{{.Slug}}/stream/admin {
+        return 403;
+    }
+
     location /{{.Slug}}/stream/ {
+        limit_except GET HEAD {
+            deny all;
+        }
         proxy_pass http://127.0.0.1:{{.IcecastLoopbackPort}}/;
         proxy_http_version 1.1;
         proxy_buffering off;

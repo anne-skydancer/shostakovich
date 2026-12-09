@@ -22,8 +22,9 @@ const version = "0.1.0"
 
 func main() {
 	runtimeDir := flag.String("runtime-dir", "/var/run/shostakovich", "Runtime directory for station sockets and snapshots")
+	stateDir := flag.String("state-dir", "", "Persistent directory for crash-resume cursors (e.g. /var/db/shostakovich); empty keeps them in --runtime-dir")
 	engineBin := flag.String("engine-bin", "shostakovich-engine", "Path to shostakovich-engine executable")
-	icecastBin := flag.String("icecast-bin", "icecast", "Path to icecast executable")
+	icecastBin := flag.String("icecast-bin", "", "Path to the icecast executable (default: icecast or icecast2 found on PATH)")
 	showVersion := flag.Bool("version", false, "Print version and exit")
 	flag.Parse()
 
@@ -36,6 +37,7 @@ func main() {
 
 	sup := runner.NewSupervisor(runner.Config{
 		RuntimeDir: *runtimeDir,
+		StateDir:   *stateDir,
 		EngineBin:  *engineBin,
 		IcecastBin: *icecastBin,
 	})

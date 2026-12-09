@@ -61,6 +61,9 @@ pub struct EngineSharedState {
     pub skip_unit_requested: AtomicBool,
     pub shutdown_requested: Arc<AtomicBool>,
     pub runtime_station_dir: PathBuf,
+    /// Where the crash-resume cursor lives. Defaults to the runtime station
+    /// folder; `--state-dir` moves it somewhere that survives a reboot.
+    pub state_station_dir: PathBuf,
 }
 
 impl EngineSharedState {
@@ -75,8 +78,16 @@ impl EngineSharedState {
             skip_track_requested: AtomicBool::new(false),
             skip_unit_requested: AtomicBool::new(false),
             shutdown_requested: Arc::new(AtomicBool::new(false)),
+            state_station_dir: runtime_station_dir.clone(),
             runtime_station_dir,
         }
+    }
+
+    /// Keeps the crash-resume cursor in `state_station_dir` instead of the
+    /// runtime folder, which is wiped at boot.
+    pub fn with_state_dir(mut self, state_station_dir: PathBuf) -> Self {
+        self.state_station_dir = state_station_dir;
+        self
     }
 }
 
@@ -451,7 +462,7 @@ pub fn run_broadcast_loop(state: Arc<EngineSharedState>, max_quanta_for_test: Op
         LuaStationRuntime::new(&snap.lua_hooks, LuaSandboxLimits::default()).ok();
 
     // Crash / reboot recovery: restore committed active BroadcastUnit (e.g. Act III of Aida) if present!
-    let restored = load_persisted_cursor(&state.runtime_station_dir);
+    let restored = load_persisted_cursor(&state.state_station_dir);
     let mut active_unit: Option<BroadcastUnit> = restored
         .as_ref()
         .and_then(|c| c.active_unit.clone())
@@ -522,7 +533,7 @@ pub fn run_broadcast_loop(state: Arc<EngineSharedState>, max_quanta_for_test: Op
             active_unit = None;
             next_track_idx_in_unit = 0;
             persist_cursor(
-                &state.runtime_station_dir,
+                &state.state_station_dir,
                 &PlaybackCursorState {
                     active_unit: None,
                     track_index_in_unit: 0,
@@ -606,7 +617,7 @@ pub fn run_broadcast_loop(state: Arc<EngineSharedState>, max_quanta_for_test: Op
                     current_static_gain = gain;
 
                     persist_cursor(
-                        &state.runtime_station_dir,
+                        &state.state_station_dir,
                         &PlaybackCursorState {
                             active_unit: Some(u.clone()),
                             track_index_in_unit: chosen_idx,
@@ -663,7 +674,7 @@ pub fn run_broadcast_loop(state: Arc<EngineSharedState>, max_quanta_for_test: Op
                 active_unit = None;
                 next_track_idx_in_unit = 0;
                 persist_cursor(
-                    &state.runtime_station_dir,
+                    &state.state_station_dir,
                     &PlaybackCursorState {
                         active_unit: None,
                         track_index_in_unit: 0,
@@ -855,7 +866,9 @@ fn main() -> ExitCode {
 
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!("Usage:");
-        println!("  shostakovich-engine --station <slug> --runtime-dir <path> [--snapshot <file>]");
+        println!(
+            "  shostakovich-engine --station <slug> --runtime-dir <path> [--snapshot <file>] [--state-dir <path>]"
+        );
         println!("  shostakovich-engine --analyze-library <media-dir>");
         println!("  shostakovich-engine --waveform <audio-file> [--buckets <16..2048>]");
         println!(
@@ -921,6 +934,7 @@ fn main() -> ExitCode {
     let mut station_slug = String::from("default");
     let mut runtime_dir = PathBuf::from("/var/run/shostakovich");
     let mut snapshot_arg: Option<PathBuf> = None;
+    let mut state_dir_arg: Option<PathBuf> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -935,6 +949,10 @@ fn main() -> ExitCode {
             }
             "--snapshot" if i + 1 < args.len() => {
                 snapshot_arg = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--state-dir" if i + 1 < args.len() => {
+                state_dir_arg = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
             _ => i += 1,
@@ -959,7 +977,21 @@ fn main() -> ExitCode {
 
     let dj_port = initial_snap.dj_loopback_port;
     let dj_lua = LuaAsyncWorker::spawn(initial_snap.lua_hooks.clone(), LuaSandboxLimits::default());
-    let state = Arc::new(EngineSharedState::new(initial_snap, station_dir.clone()));
+    let state_station_dir = match &state_dir_arg {
+        Some(dir) => dir.join("stations").join(&station_slug),
+        None => station_dir.clone(),
+    };
+    // Carry an existing cursor over the first time --state-dir is used, so
+    // upgrading does not lose the current album position.
+    if state_station_dir != station_dir
+        && !state_station_dir.join("cursor.json").exists()
+        && let Some(old) = load_persisted_cursor(&station_dir)
+    {
+        persist_cursor(&state_station_dir, &old);
+    }
+    let state = Arc::new(
+        EngineSharedState::new(initial_snap, station_dir.clone()).with_state_dir(state_station_dir),
+    );
 
     if dj_port > 0 {
         let st_for_dj = Arc::clone(&state);
@@ -1294,7 +1326,12 @@ mod tests {
 
         let mut initial_snap = default_standby_snapshot("classical");
         initial_snap.units = vec![aida_unit];
-        let state_before_crash = Arc::new(EngineSharedState::new(initial_snap, tmp_dir.clone()));
+        // The cursor lives in a separate state folder (--state-dir), as in
+        // production where the runtime folder is wiped at boot.
+        let state_dir = tmp_dir.join("persistent-state");
+        let state_before_crash = Arc::new(
+            EngineSharedState::new(initial_snap, tmp_dir.clone()).with_state_dir(state_dir.clone()),
+        );
         run_broadcast_loop(Arc::clone(&state_before_crash), Some(3));
 
         assert_eq!(
@@ -1305,12 +1342,19 @@ mod tests {
             vec!["Prelude", "Celeste Aida"]
         );
 
-        let saved_cursor = load_persisted_cursor(&tmp_dir).expect("cursor.json persisted");
+        let saved_cursor = load_persisted_cursor(&state_dir).expect("cursor.json persisted");
+        assert!(
+            !tmp_dir.join("cursor.json").exists(),
+            "cursor must not be written to the runtime folder when a state dir is set"
+        );
         assert_eq!(saved_cursor.track_index_in_unit, 1);
 
         let mut post_2200_snap = default_standby_snapshot("classical");
         post_2200_snap.units = vec![jazz_unit];
-        let state_after_reboot = Arc::new(EngineSharedState::new(post_2200_snap, tmp_dir.clone()));
+        let state_after_reboot = Arc::new(
+            EngineSharedState::new(post_2200_snap, tmp_dir.clone())
+                .with_state_dir(state_dir.clone()),
+        );
 
         run_broadcast_loop(Arc::clone(&state_after_reboot), Some(7));
 

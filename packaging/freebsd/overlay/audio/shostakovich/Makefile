@@ -36,9 +36,9 @@ SUB_LIST=	USERS=${USERS} \
 		GROUPS=${GROUPS}
 
 OPTIONS_DEFINE=		FFMPEG PGSQL
-OPTIONS_DEFAULT=	FFMPEG PGSQL
+OPTIONS_DEFAULT=	FFMPEG
 FFMPEG_DESC=		FFmpeg support for AAC-LC, HLS MPEG-TS, and legacy audio ingest
-PGSQL_DESC=		Local PostgreSQL server inside the same jail
+PGSQL_DESC=		Local PostgreSQL server (optional mirror of the state file)
 
 FFMPEG_RUN_DEPENDS=	ffmpeg:multimedia/ffmpeg
 PGSQL_USES=		pgsql
