@@ -9,6 +9,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -40,19 +41,28 @@ type Server struct {
 	onMediaChanged func(stationSlug string)
 	sessionsMu     sync.RWMutex
 	sessions       map[string]int64 // session token -> user ID
+	maxUploadBytes int64
 }
 
 func NewServer(store *state.Store, runtimeDir string) *Server {
 	return &Server{
-		store:      store,
-		runtimeDir: runtimeDir,
-		sftpInfo:   SFTPEndpointInfo{Enabled: false, Port: 2022},
-		sessions:   make(map[string]int64),
+		store:          store,
+		runtimeDir:     runtimeDir,
+		sftpInfo:       SFTPEndpointInfo{Enabled: false, Port: 2022},
+		sessions:       make(map[string]int64),
+		maxUploadBytes: DefaultMaxUploadBytes,
 	}
 }
 
-func (s *Server) ConfigureSFTPInfo(info SFTPEndpointInfo, onMediaChanged func(stationSlug string)) {
+// ConfigureSFTPInfo publishes the SFTP endpoint details shown in the UI.
+func (s *Server) ConfigureSFTPInfo(info SFTPEndpointInfo) {
 	s.sftpInfo = info
+}
+
+// SetMediaChangedHook registers the callback run after media is uploaded
+// through the web UI (normally: queue a library scan). It is independent of
+// SFTP, so uploads air even when SFTP is disabled or failed to start.
+func (s *Server) SetMediaChangedHook(onMediaChanged func(stationSlug string)) {
 	s.onMediaChanged = onMediaChanged
 }
 
@@ -73,8 +83,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/v1/storage-locations/host-commands", s.handleStorageHostCommands)
 	mux.HandleFunc("/api/v1/settings/metadata-services", s.handleMetadataServices)
 	mux.HandleFunc("/api/v1/ops/import-dry-run", s.handleImportDryRun)
+	mux.HandleFunc("/api/v1/system/edge", s.handleEdgeStatus)
 	mux.HandleFunc("/", s.handleIndex)
-	return mux
+	return s.limitRequests(mux)
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
@@ -121,6 +132,10 @@ func (s *Server) handleSetupClaim(w http.ResponseWriter, r *http.Request) {
 	}
 
 	codes, err := s.store.ClaimInitialOwner(req.ClaimToken, false, req.Email, req.DisplayName, req.Password, req.PublicHost)
+	if errors.Is(err, state.ErrInvalidPublicHost) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
 	if err != nil {
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": err.Error()})
 		return
@@ -1175,9 +1190,30 @@ func RunEngineLibraryAnalysis(store *state.Store, st state.Station, runtimeDir, 
 	return tracks, clipped, enc, nil
 }
 
+// materializeLocks serialises MaterializeStationArtifacts per runtime folder
+// and station, so HTTP handlers, the job worker and startup never interleave
+// writes for the same station.
+var materializeLocks sync.Map // key: runtimeDir + "\x00" + slug -> *sync.Mutex
+
+func materializeLock(runtimeDir, slug string) *sync.Mutex {
+	mu, _ := materializeLocks.LoadOrStore(runtimeDir+"\x00"+slug, &sync.Mutex{})
+	return mu.(*sync.Mutex)
+}
+
 // MaterializeStationArtifacts writes the station's autonomous snapshot.json,
 // loopback icecast.xml, and updated stock nginx configuration into runtimeDir.
+//
+// The station is re-read from the store once the per-station lock is held,
+// so when two callers race the files always end up reflecting the latest
+// stored state rather than whichever caller's copy happened to write last.
 func MaterializeStationArtifacts(store *state.Store, st state.Station, runtimeDir string) error {
+	mu := materializeLock(runtimeDir, st.Slug)
+	mu.Lock()
+	defer mu.Unlock()
+	if fresh, err := store.GetStation(st.Slug); err == nil {
+		st = *fresh
+	}
+
 	stDir := filepath.Join(runtimeDir, "stations", st.Slug)
 	for _, sub := range []string{"icecast-logs", "icecast-web", "icecast-admin", "public", "hls"} {
 		if err := os.MkdirAll(filepath.Join(stDir, sub), 0o755); err != nil {
@@ -1211,10 +1247,36 @@ func MaterializeStationArtifacts(store *state.Store, st state.Station, runtimeDi
 	if err != nil {
 		return err
 	}
-	if err := edge.WriteAtomicFile(filepath.Join(runtimeDir, "nginx", "shostakovich.conf"), []byte(ngxConf), 0o644); err != nil {
+	if err := edge.WriteAtomicFile(filepath.Join(runtimeDir, "nginx", edge.CandidateConfName), []byte(ngxConf), 0o644); err != nil {
 		return fmt.Errorf("write nginx conf: %w", err)
 	}
+	// Ask the root-owned shostakovich-nginx-reload service to install and
+	// reload it; the outcome appears in <runtime>/nginx/reload.status.
+	if err := edge.RequestNginxReload(runtimeDir); err != nil {
+		return fmt.Errorf("request nginx reload: %w", err)
+	}
 	return nil
+}
+
+// handleEdgeStatus reports the outcome of the last nginx reload, so the UI
+// can show whether new stations are actually being served.
+func (s *Server) handleEdgeStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	if !s.requireSession(w, r) {
+		return
+	}
+	st := edge.ReadReloadStatus(s.runtimeDir)
+	if st == nil {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"nginx_reload": nil,
+			"hint":         "no reload has completed yet; check that the shostakovich nginx reload service is running",
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"nginx_reload": st})
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {

@@ -72,12 +72,26 @@ type Server struct {
 	mu           sync.Mutex
 	listener     net.Listener
 	failedByHost map[string]failWindow
+
+	// handshakeTimeout bounds the SSH handshake and authentication; zero
+	// means the package default.
+	handshakeTimeout time.Duration
 }
 
 type failWindow struct {
 	count       int
 	blockedTill time.Time
+	lastFail    time.Time
 }
+
+// Brute-force throttling and handshake limits.
+const (
+	maxPasswordFailures = 8                // failures before a host is blocked
+	blockDuration       = 2 * time.Minute  // how long a host stays blocked
+	failureMemory       = 15 * time.Minute // failures older than this are forgotten
+	maxTrackedHosts     = 10_000           // bound on failedByHost
+	handshakeTimeout    = 30 * time.Second // SSH handshake + authentication deadline
+)
 
 // NewUnifiedServer loads or generates the persistent Ed25519 SSH host key in `hostKeyPath`
 // and prepares the unified-account SFTP server with password + public-key auth and brute-force throttling.
@@ -156,29 +170,64 @@ func (s *Server) isRateLimited(remoteHost string) bool {
 	if !ok {
 		return false
 	}
-	if time.Now().After(w.blockedTill) {
-		if w.count >= 8 {
-			delete(s.failedByHost, remoteHost)
+	now := time.Now()
+	if w.count >= maxPasswordFailures {
+		if now.Before(w.blockedTill) {
+			return true
 		}
+		delete(s.failedByHost, remoteHost)
 		return false
 	}
-	return w.count >= 8
+	if now.Sub(w.lastFail) > failureMemory {
+		delete(s.failedByHost, remoteHost)
+	}
+	return false
 }
 
-func (s *Server) recordAuthOutcome(remoteHost string, success bool) {
+// recordPasswordFailure counts a failed password attempt for remoteHost.
+// Public-key misses are not counted: clients routinely offer several keys,
+// and a key cannot be guessed the way a password can.
+func (s *Server) recordPasswordFailure(remoteHost string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if success {
-		delete(s.failedByHost, remoteHost)
-		return
+	now := time.Now()
+	if len(s.failedByHost) >= maxTrackedHosts {
+		s.pruneLocked(now)
 	}
 	w := s.failedByHost[remoteHost]
-	w.count++
-	if w.count >= 8 {
-		w.blockedTill = time.Now().Add(2 * time.Minute)
+	if now.Sub(w.lastFail) > failureMemory && w.count < maxPasswordFailures {
+		w = failWindow{}
 	}
-	s.failedByHost[remoteHost] = w
+	w.count++
+	w.lastFail = now
+	if w.count >= maxPasswordFailures {
+		w.blockedTill = now.Add(blockDuration)
+	}
+	if _, tracked := s.failedByHost[remoteHost]; tracked || len(s.failedByHost) < maxTrackedHosts {
+		s.failedByHost[remoteHost] = w
+	}
 }
+
+// recordSuccess clears remoteHost's failures. Called only once the SSH
+// handshake has fully completed, never from inside an auth callback (a
+// public-key query without a signature also reaches the callback).
+func (s *Server) recordSuccess(remoteHost string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.failedByHost, remoteHost)
+}
+
+// pruneLocked drops expired blocks and forgotten failures.
+func (s *Server) pruneLocked(now time.Time) {
+	for host, w := range s.failedByHost {
+		if (w.count >= maxPasswordFailures && now.After(w.blockedTill)) ||
+			(w.count < maxPasswordFailures && now.Sub(w.lastFail) > failureMemory) {
+			delete(s.failedByHost, host)
+		}
+	}
+}
+
+const grantExtension = "shostakovich-grant"
 
 func (s *Server) handleConn(rawConn net.Conn) {
 	defer rawConn.Close()
@@ -188,7 +237,23 @@ func (s *Server) handleConn(rawConn net.Conn) {
 		return
 	}
 
-	var granted *SessionGrant
+	// Grants are keyed by an opaque id carried in ssh.Permissions, so the
+	// session uses exactly the identity that completed authentication, not
+	// whatever a callback saw last (e.g. an unsigned public-key query).
+	var (
+		grantsMu sync.Mutex
+		grants   = map[string]*SessionGrant{}
+		nextID   int
+	)
+	remember := func(g *SessionGrant) *ssh.Permissions {
+		grantsMu.Lock()
+		defer grantsMu.Unlock()
+		nextID++
+		id := fmt.Sprintf("%d", nextID)
+		grants[id] = g
+		return &ssh.Permissions{Extensions: map[string]string{grantExtension: id}}
+	}
+
 	sshCfg := &ssh.ServerConfig{
 		MaxAuthTries: 4,
 		PasswordCallback: func(c ssh.ConnMetadata, pass []byte) (*ssh.Permissions, error) {
@@ -197,12 +262,10 @@ func (s *Server) handleConn(rawConn net.Conn) {
 			}
 			res, err := s.passAuth(c.User(), string(pass))
 			if err != nil {
-				s.recordAuthOutcome(remoteHost, false)
+				s.recordPasswordFailure(remoteHost)
 				return nil, err
 			}
-			s.recordAuthOutcome(remoteHost, true)
-			granted = res
-			return &ssh.Permissions{}, nil
+			return remember(res), nil
 		},
 	}
 	if s.pubKeyAuth != nil {
@@ -212,21 +275,38 @@ func (s *Server) handleConn(rawConn net.Conn) {
 			}
 			res, err := s.pubKeyAuth(c.User(), key)
 			if err != nil {
-				s.recordAuthOutcome(remoteHost, false)
 				return nil, err
 			}
-			s.recordAuthOutcome(remoteHost, true)
-			granted = res
-			return &ssh.Permissions{}, nil
+			return remember(res), nil
 		}
 	}
 	sshCfg.AddHostKey(s.hostSigner)
 
+	// A client that connects and then stalls must not hold a goroutine and
+	// socket forever: the whole handshake, authentication included, has a
+	// deadline. It is cleared once the session is established.
+	hsTimeout := s.handshakeTimeout
+	if hsTimeout <= 0 {
+		hsTimeout = handshakeTimeout
+	}
+	_ = rawConn.SetDeadline(time.Now().Add(hsTimeout))
 	sshConn, chans, reqs, err := ssh.NewServerConn(rawConn, sshCfg)
-	if err != nil || granted == nil {
+	if err != nil {
 		return
 	}
 	defer sshConn.Close()
+	_ = rawConn.SetDeadline(time.Time{})
+
+	var granted *SessionGrant
+	if sshConn.Permissions != nil {
+		grantsMu.Lock()
+		granted = grants[sshConn.Permissions.Extensions[grantExtension]]
+		grantsMu.Unlock()
+	}
+	if granted == nil {
+		return
+	}
+	s.recordSuccess(remoteHost)
 	go ssh.DiscardRequests(reqs)
 
 	fsHandler := newVirtualHandler(*granted, s.onMutation)

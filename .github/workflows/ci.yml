@@ -61,8 +61,10 @@ jobs:
       - uses: actions/checkout@v4
       - name: shellcheck
         run: |
-          find packaging -name '*.sh' -print0 | xargs -0 shellcheck --severity=error
+          find packaging scripts -name '*.sh' -print0 | xargs -0 shellcheck --severity=error
           shellcheck --severity=error --shell=sh packaging/s6/*/run
+      - name: docs claims match the code
+        run: sh scripts/check-claims.sh
 
   freebsd:
     name: FreeBSD 15.1 (Rust + Go)

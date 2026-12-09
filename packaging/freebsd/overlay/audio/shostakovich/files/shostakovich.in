@@ -2,13 +2,19 @@
 # SPDX-License-Identifier: GPL-3.0-only
 #
 # PROVIDE: shostakovich
-# REQUIRE: LOGIN postgresql nginx
+# REQUIRE: LOGIN nginx
 # KEYWORD: shutdown
 #
 # Add to /etc/rc.conf (or `sysrc shostakovich_enable="YES"`):
 #   shostakovich_enable="YES"
 #   shostakovich_sftp_listen=":2022"
 #   shostakovich_public_host="radio.example.org"
+#
+# Three processes are started:
+#   shostakovich-nginx-reload  root; installs the nginx config that the control
+#                              plane renders and reloads nginx when asked
+#   shostakovich-runner        unprivileged; supervises Icecast and the engines
+#   shostakovich-control       unprivileged; web UI, API and SFTP
 
 . /etc/rc.subr
 
@@ -24,32 +30,55 @@ load_rc_config $name
 : ${shostakovich_runtime_dir:="/var/run/shostakovich"}
 : ${shostakovich_sftp_listen:=":2022"}
 : ${shostakovich_public_host:="localhost"}
+: ${shostakovich_nginx_include:="%%PREFIX%%/etc/nginx/conf.d/shostakovich.conf"}
 
 pidfile="${shostakovich_runtime_dir}/shostakovich-control.pid"
 runner_pidfile="${shostakovich_runtime_dir}/shostakovich-runner.pid"
+# Root-owned pid file kept outside the unprivileged runtime folder.
+reload_pidfile="/var/run/shostakovich-nginx-reload.pid"
 
 control_bin="%%PREFIX%%/bin/shostakovich-control"
 runner_bin="%%PREFIX%%/bin/shostakovich-runner"
 engine_bin="%%PREFIX%%/bin/shostakovich-engine"
+reload_bin="%%PREFIX%%/bin/shostakovich-nginx-reload"
 icecast_bin="%%PREFIX%%/bin/icecast"
+nginx_bin="%%PREFIX%%/sbin/nginx"
 svc_path="/sbin:/bin:/usr/sbin:/usr/bin:%%PREFIX%%/sbin:%%PREFIX%%/bin"
 
 start_precmd="shostakovich_prestart"
 start_cmd="shostakovich_start"
 stop_cmd="shostakovich_stop"
+status_cmd="shostakovich_status"
+extra_commands="status"
 
 shostakovich_prestart()
 {
+    # /var/run is cleaned at boot (cleanvar), so recreate the runtime tree on
+    # every start. nginx reads HLS segments and public files from it, so the
+    # tree is world-traversable; secrets inside are written 0600/0640.
     install -d -o "${shostakovich_user}" -g "${shostakovich_group}" -m 0750 "${shostakovich_data_dir}"
     install -d -o "${shostakovich_user}" -g "${shostakovich_group}" -m 0755 "${shostakovich_runtime_dir}"
+    install -d -o "${shostakovich_user}" -g "${shostakovich_group}" -m 0750 "${shostakovich_runtime_dir}/nginx"
+    install -d -m 0755 "$(dirname "${shostakovich_nginx_include}")"
+    # Older releases linked the include into /var/run, which dangles after a
+    # reboot and stops nginx from starting. Replace it with a real file.
+    if [ -L "${shostakovich_nginx_include}" ]; then
+        rm -f "${shostakovich_nginx_include}"
+    fi
 }
 
 shostakovich_start()
 {
-    echo "Starting shostakovich-runner and shostakovich-control."
+    echo "Starting shostakovich-nginx-reload, shostakovich-runner and shostakovich-control."
+    /usr/bin/env PATH="${svc_path}" /usr/sbin/daemon -r -P "${reload_pidfile}" -t shostakovich-nginx-reload \
+        "${reload_bin}" --watch \
+        --runtime-dir "${shostakovich_runtime_dir}" \
+        --active "${shostakovich_nginx_include}" \
+        --nginx-bin "${nginx_bin}"
     /usr/bin/env PATH="${svc_path}" /usr/sbin/daemon -r -P "${runner_pidfile}" -u "${shostakovich_user}" \
         "${runner_bin}" \
         --runtime-dir "${shostakovich_runtime_dir}" \
+        --state-dir "${shostakovich_data_dir}" \
         --engine-bin "${engine_bin}" \
         --icecast-bin "${icecast_bin}"
     /usr/bin/env PATH="${svc_path}" /usr/sbin/daemon -r -P "${pidfile}" -u "${shostakovich_user}" \
@@ -63,11 +92,27 @@ shostakovich_start()
 
 shostakovich_stop()
 {
-    for pf in "${pidfile}" "${runner_pidfile}"; do
+    for pf in "${pidfile}" "${runner_pidfile}" "${reload_pidfile}"; do
         if [ -f "${pf}" ]; then
             kill -TERM "$(cat "${pf}")" 2>/dev/null || true
         fi
     done
+}
+
+shostakovich_status()
+{
+    rc=0
+    for pair in "control:${pidfile}" "runner:${runner_pidfile}" "nginx-reload:${reload_pidfile}"; do
+        label="${pair%%:*}"
+        pf="${pair#*:}"
+        if [ -f "${pf}" ] && kill -0 "$(cat "${pf}")" 2>/dev/null; then
+            echo "shostakovich-${label} is running as pid $(cat "${pf}")."
+        else
+            echo "shostakovich-${label} is not running."
+            rc=1
+        fi
+    done
+    return ${rc}
 }
 
 run_rc_command "$1"

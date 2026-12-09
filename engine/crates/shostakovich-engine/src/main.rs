@@ -61,6 +61,9 @@ pub struct EngineSharedState {
     pub skip_unit_requested: AtomicBool,
     pub shutdown_requested: Arc<AtomicBool>,
     pub runtime_station_dir: PathBuf,
+    /// Where the crash-resume cursor lives. Defaults to the runtime station
+    /// folder; `--state-dir` moves it somewhere that survives a reboot.
+    pub state_station_dir: PathBuf,
 }
 
 impl EngineSharedState {
@@ -75,8 +78,16 @@ impl EngineSharedState {
             skip_track_requested: AtomicBool::new(false),
             skip_unit_requested: AtomicBool::new(false),
             shutdown_requested: Arc::new(AtomicBool::new(false)),
+            state_station_dir: runtime_station_dir.clone(),
             runtime_station_dir,
         }
+    }
+
+    /// Keeps the crash-resume cursor in `state_station_dir` instead of the
+    /// runtime folder, which is wiped at boot.
+    pub fn with_state_dir(mut self, state_station_dir: PathBuf) -> Self {
+        self.state_station_dir = state_station_dir;
+        self
     }
 }
 
@@ -119,9 +130,11 @@ pub fn handle_rpc_request(state: &EngineSharedState, req: JsonRpcRequest) -> Jso
                         format!("lua staging validation rejected snapshot: {lua_err}"),
                     );
                 }
-                if let Err(e) =
-                    write_atomic_json(&state.runtime_station_dir.join("snapshot.json"), &new_snap)
-                {
+                if let Err(e) = write_atomic_json(
+                    &state.runtime_station_dir.join("snapshot.json"),
+                    &new_snap,
+                    PRIVATE_FILE_MODE,
+                ) {
                     return JsonRpcResponse::err(
                         req.id,
                         -32001,
@@ -170,16 +183,41 @@ pub fn handle_rpc_request(state: &EngineSharedState, req: JsonRpcRequest) -> Jso
     }
 }
 
-fn write_atomic_json<T: serde::Serialize>(dst: &Path, value: &T) -> Result<(), String> {
+/// Atomically replaces `dst` with pretty JSON, created with `mode` on Unix.
+///
+/// `snapshot.json` carries the Icecast source and DJ passwords, so it and the
+/// cursor are written `0600`; files nginx serves (nowplaying.json) use `0644`.
+fn write_atomic_json<T: serde::Serialize>(dst: &Path, value: &T, mode: u32) -> Result<(), String> {
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
     }
     let bytes = serde_json::to_vec_pretty(value).map_err(|e| format!("serialize json: {e}"))?;
     let tmp = dst.with_extension("json.tmp");
-    fs::write(&tmp, &bytes).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+    let _ = fs::remove_file(&tmp);
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(mode);
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
+    let mut f = opts
+        .open(&tmp)
+        .map_err(|e| format!("create {}: {e}", tmp.display()))?;
+    std::io::Write::write_all(&mut f, &bytes)
+        .and_then(|()| f.sync_all())
+        .map_err(|e| format!("write {}: {e}", tmp.display()))?;
+    drop(f);
     fs::rename(&tmp, dst).map_err(|e| format!("rename {}: {e}", dst.display()))?;
     Ok(())
 }
+
+/// Mode for files holding secrets or private state.
+const PRIVATE_FILE_MODE: u32 = 0o600;
+/// Mode for files served to listeners through nginx.
+const PUBLIC_FILE_MODE: u32 = 0o644;
 
 fn load_persisted_cursor(station_dir: &Path) -> Option<PlaybackCursorState> {
     let raw = fs::read(station_dir.join("cursor.json")).ok()?;
@@ -187,7 +225,7 @@ fn load_persisted_cursor(station_dir: &Path) -> Option<PlaybackCursorState> {
 }
 
 fn persist_cursor(station_dir: &Path, cursor: &PlaybackCursorState) {
-    let _ = write_atomic_json(&station_dir.join("cursor.json"), cursor);
+    let _ = write_atomic_json(&station_dir.join("cursor.json"), cursor, PRIVATE_FILE_MODE);
 }
 
 fn output_topology_changed(old: &StationSnapshot, new: &StationSnapshot) -> bool {
@@ -451,7 +489,7 @@ pub fn run_broadcast_loop(state: Arc<EngineSharedState>, max_quanta_for_test: Op
         LuaStationRuntime::new(&snap.lua_hooks, LuaSandboxLimits::default()).ok();
 
     // Crash / reboot recovery: restore committed active BroadcastUnit (e.g. Act III of Aida) if present!
-    let restored = load_persisted_cursor(&state.runtime_station_dir);
+    let restored = load_persisted_cursor(&state.state_station_dir);
     let mut active_unit: Option<BroadcastUnit> = restored
         .as_ref()
         .and_then(|c| c.active_unit.clone())
@@ -474,6 +512,7 @@ pub fn run_broadcast_loop(state: Arc<EngineSharedState>, max_quanta_for_test: Op
     let _ = write_atomic_json(
         &state.runtime_station_dir.join("public/nowplaying.json"),
         &initial_np,
+        PUBLIC_FILE_MODE,
     );
 
     let clock_origin = Instant::now();
@@ -522,7 +561,7 @@ pub fn run_broadcast_loop(state: Arc<EngineSharedState>, max_quanta_for_test: Op
             active_unit = None;
             next_track_idx_in_unit = 0;
             persist_cursor(
-                &state.runtime_station_dir,
+                &state.state_station_dir,
                 &PlaybackCursorState {
                     active_unit: None,
                     track_index_in_unit: 0,
@@ -606,7 +645,7 @@ pub fn run_broadcast_loop(state: Arc<EngineSharedState>, max_quanta_for_test: Op
                     current_static_gain = gain;
 
                     persist_cursor(
-                        &state.runtime_station_dir,
+                        &state.state_station_dir,
                         &PlaybackCursorState {
                             active_unit: Some(u.clone()),
                             track_index_in_unit: chosen_idx,
@@ -640,6 +679,7 @@ pub fn run_broadcast_loop(state: Arc<EngineSharedState>, max_quanta_for_test: Op
                         let _ = write_atomic_json(
                             &state.runtime_station_dir.join("public/nowplaying.json"),
                             &np,
+                            PUBLIC_FILE_MODE,
                         );
                         let label = if !display_track.artist.is_empty() {
                             format!("{} - {}", display_track.artist, display_track.title)
@@ -663,7 +703,7 @@ pub fn run_broadcast_loop(state: Arc<EngineSharedState>, max_quanta_for_test: Op
                 active_unit = None;
                 next_track_idx_in_unit = 0;
                 persist_cursor(
-                    &state.runtime_station_dir,
+                    &state.state_station_dir,
                     &PlaybackCursorState {
                         active_unit: None,
                         track_index_in_unit: 0,
@@ -718,6 +758,7 @@ pub fn run_broadcast_loop(state: Arc<EngineSharedState>, max_quanta_for_test: Op
                 let _ = write_atomic_json(
                     &state.runtime_station_dir.join("public/nowplaying.json"),
                     &np,
+                    PUBLIC_FILE_MODE,
                 );
                 outputs.announce_label(&format!(
                     "{} - {}",
@@ -855,7 +896,9 @@ fn main() -> ExitCode {
 
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!("Usage:");
-        println!("  shostakovich-engine --station <slug> --runtime-dir <path> [--snapshot <file>]");
+        println!(
+            "  shostakovich-engine --station <slug> --runtime-dir <path> [--snapshot <file>] [--state-dir <path>]"
+        );
         println!("  shostakovich-engine --analyze-library <media-dir>");
         println!("  shostakovich-engine --waveform <audio-file> [--buckets <16..2048>]");
         println!(
@@ -921,6 +964,7 @@ fn main() -> ExitCode {
     let mut station_slug = String::from("default");
     let mut runtime_dir = PathBuf::from("/var/run/shostakovich");
     let mut snapshot_arg: Option<PathBuf> = None;
+    let mut state_dir_arg: Option<PathBuf> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -935,6 +979,10 @@ fn main() -> ExitCode {
             }
             "--snapshot" if i + 1 < args.len() => {
                 snapshot_arg = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--state-dir" if i + 1 < args.len() => {
+                state_dir_arg = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
             _ => i += 1,
@@ -959,7 +1007,21 @@ fn main() -> ExitCode {
 
     let dj_port = initial_snap.dj_loopback_port;
     let dj_lua = LuaAsyncWorker::spawn(initial_snap.lua_hooks.clone(), LuaSandboxLimits::default());
-    let state = Arc::new(EngineSharedState::new(initial_snap, station_dir.clone()));
+    let state_station_dir = match &state_dir_arg {
+        Some(dir) => dir.join("stations").join(&station_slug),
+        None => station_dir.clone(),
+    };
+    // Carry an existing cursor over the first time --state-dir is used, so
+    // upgrading does not lose the current album position.
+    if state_station_dir != station_dir
+        && !state_station_dir.join("cursor.json").exists()
+        && let Some(old) = load_persisted_cursor(&station_dir)
+    {
+        persist_cursor(&state_station_dir, &old);
+    }
+    let state = Arc::new(
+        EngineSharedState::new(initial_snap, station_dir.clone()).with_state_dir(state_station_dir),
+    );
 
     if dj_port > 0 {
         let st_for_dj = Arc::clone(&state);
@@ -998,6 +1060,34 @@ mod tests {
     use livedj::handle_dj_stream;
     use shostakovich_ipc::{DjAccountSnapshot, MountSnapshot, QueuedTrack};
     use std::net::{TcpListener, TcpStream};
+
+    #[cfg(unix)]
+    #[test]
+    fn private_json_files_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = env::temp_dir().join(format!("shost-mode-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let snap = dir.join("snapshot.json");
+        let np = dir.join("nowplaying.json");
+        write_atomic_json(
+            &snap,
+            &serde_json::json!({"icecast_source_password": "s"}),
+            PRIVATE_FILE_MODE,
+        )
+        .unwrap();
+        write_atomic_json(&np, &serde_json::json!({"title": "t"}), PUBLIC_FILE_MODE).unwrap();
+        // Rewriting keeps the mode (the temp file is created fresh each time).
+        write_atomic_json(
+            &snap,
+            &serde_json::json!({"icecast_source_password": "t"}),
+            PRIVATE_FILE_MODE,
+        )
+        .unwrap();
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&snap), 0o600);
+        assert_eq!(mode(&np), 0o644);
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     fn build_wav_bytes_48k_stereo(frames: usize) -> Vec<u8> {
         let channels: u16 = 2;
@@ -1294,7 +1384,12 @@ mod tests {
 
         let mut initial_snap = default_standby_snapshot("classical");
         initial_snap.units = vec![aida_unit];
-        let state_before_crash = Arc::new(EngineSharedState::new(initial_snap, tmp_dir.clone()));
+        // The cursor lives in a separate state folder (--state-dir), as in
+        // production where the runtime folder is wiped at boot.
+        let state_dir = tmp_dir.join("persistent-state");
+        let state_before_crash = Arc::new(
+            EngineSharedState::new(initial_snap, tmp_dir.clone()).with_state_dir(state_dir.clone()),
+        );
         run_broadcast_loop(Arc::clone(&state_before_crash), Some(3));
 
         assert_eq!(
@@ -1305,12 +1400,19 @@ mod tests {
             vec!["Prelude", "Celeste Aida"]
         );
 
-        let saved_cursor = load_persisted_cursor(&tmp_dir).expect("cursor.json persisted");
+        let saved_cursor = load_persisted_cursor(&state_dir).expect("cursor.json persisted");
+        assert!(
+            !tmp_dir.join("cursor.json").exists(),
+            "cursor must not be written to the runtime folder when a state dir is set"
+        );
         assert_eq!(saved_cursor.track_index_in_unit, 1);
 
         let mut post_2200_snap = default_standby_snapshot("classical");
         post_2200_snap.units = vec![jazz_unit];
-        let state_after_reboot = Arc::new(EngineSharedState::new(post_2200_snap, tmp_dir.clone()));
+        let state_after_reboot = Arc::new(
+            EngineSharedState::new(post_2200_snap, tmp_dir.clone())
+                .with_state_dir(state_dir.clone()),
+        );
 
         run_broadcast_loop(Arc::clone(&state_after_reboot), Some(7));
 

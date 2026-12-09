@@ -12,15 +12,27 @@ import (
 	"path/filepath"
 	"sync"
 	"time"
+
+	"github.com/anne-skydancer/shostakovich/control/internal/fsutil"
 )
 
 // Standard background job kinds replacing Redis + Supervisor workers.
 const (
-	JobKindLibraryScan     = "library.scan"
-	JobKindStoragePrefetch = "storage.prefetch"
-	JobKindStorageVerify   = "storage.verify"
-	JobKindRecordingUpload = "storage.upload_recording"
+	JobKindLibraryScan   = "library.scan"
+	JobKindStorageVerify = "storage.verify"
 )
+
+// Retention for finished jobs. Completed jobs are only kept for inspection;
+// failed jobs are kept longer so an operator can see why they failed.
+const (
+	completedJobRetention = 7 * 24 * time.Hour
+	failedJobRetention    = 30 * 24 * time.Hour
+)
+
+// CoalesceMaxDelay bounds how far EnqueueCoalesced may keep pushing back a
+// pending job: a continuous stream of uploads still gets scanned at least
+// once per this interval.
+const CoalesceMaxDelay = 60 * time.Second
 
 // JobState mirrors background_jobs.state in 0001_initial_schema.sql.
 type JobState string
@@ -54,6 +66,11 @@ type JobBackend interface {
 	ClaimNext(ctx context.Context, queueName string, now time.Time) (*Job, error)
 	Complete(ctx context.Context, jobID int64) error
 	FailOrRetry(ctx context.Context, jobID int64, errMsg string, nextRetryAt time.Time) error
+	// EnqueueCoalesced behaves like Enqueue unless a job with the same queue,
+	// kind and payload is still waiting to run. In that case no new job is
+	// added: the waiting job's run time moves to runAt (debounce), but never
+	// later than CoalesceMaxDelay after that job was created.
+	EnqueueCoalesced(ctx context.Context, queueName string, kind string, payload any, runAt time.Time, maxAttempts int) (int64, error)
 }
 
 // PostgresJobBackend implements JobBackend against PostgreSQL's background_jobs
@@ -90,10 +107,49 @@ func (p *PostgresJobBackend) Enqueue(ctx context.Context, queueName, kind string
 	return id, err
 }
 
+func (p *PostgresJobBackend) EnqueueCoalesced(ctx context.Context, queueName, kind string, payload any, runAt time.Time, maxAttempts int) (int64, error) {
+	if queueName == "" {
+		queueName = "default"
+	}
+	if runAt.IsZero() {
+		runAt = time.Now().UTC()
+	}
+	raw, err := marshalJobPayload(payload)
+	if err != nil {
+		return 0, err
+	}
+	var id int64
+	err = p.conn.QueryRowContext(ctx, `
+		UPDATE background_jobs
+		SET run_at = LEAST(GREATEST(run_at, $4), created_at + make_interval(secs => $5))
+		WHERE id = (
+			SELECT id FROM background_jobs
+			WHERE queue_name = $1 AND job_kind = $2 AND state = 'ready' AND payload_json = $3::jsonb
+			ORDER BY id ASC
+			FOR UPDATE SKIP LOCKED
+			LIMIT 1
+		)
+		RETURNING id
+	`, queueName, kind, string(raw), runAt, CoalesceMaxDelay.Seconds()).Scan(&id)
+	if err == nil {
+		return id, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return 0, err
+	}
+	return p.Enqueue(ctx, queueName, kind, json.RawMessage(raw), runAt, maxAttempts)
+}
+
 func (p *PostgresJobBackend) ClaimNext(ctx context.Context, queueName string, now time.Time) (*Job, error) {
 	if queueName == "" {
 		queueName = "default"
 	}
+	// Purge finished jobs past their retention window.
+	_, _ = p.conn.ExecContext(ctx, `
+		DELETE FROM background_jobs
+		WHERE queue_name = $1
+		  AND ((state = 'completed' AND run_at < $2) OR (state = 'failed' AND run_at < $3))
+	`, queueName, now.Add(-completedJobRetention), now.Add(-failedJobRetention))
 	// Reap stale running jobs locked >15 minutes ago (e.g. after power loss) before claiming.
 	_, _ = p.conn.ExecContext(ctx, `
 		UPDATE background_jobs
@@ -224,6 +280,52 @@ func (l *LocalJobBackend) Enqueue(_ context.Context, queueName, kind string, pay
 	return id, nil
 }
 
+func (l *LocalJobBackend) EnqueueCoalesced(ctx context.Context, queueName, kind string, payload any, runAt time.Time, maxAttempts int) (int64, error) {
+	if queueName == "" {
+		queueName = "default"
+	}
+	if runAt.IsZero() {
+		runAt = time.Now().UTC()
+	}
+	raw, err := marshalJobPayload(payload)
+	if err != nil {
+		return 0, err
+	}
+
+	l.mu.Lock()
+	for i := range l.jobs {
+		j := &l.jobs[i]
+		if j.QueueName != queueName || j.Kind != kind || j.State != JobReady || !jsonEqual(j.Payload, raw) {
+			continue
+		}
+		newRunAt := runAt
+		if j.RunAt.After(newRunAt) {
+			newRunAt = j.RunAt
+		}
+		if ceiling := j.CreatedAt.Add(CoalesceMaxDelay); newRunAt.After(ceiling) {
+			newRunAt = ceiling
+		}
+		j.RunAt = newRunAt
+		id := j.ID
+		err := l.saveLocked()
+		l.mu.Unlock()
+		return id, err
+	}
+	l.mu.Unlock()
+	return l.Enqueue(ctx, queueName, kind, json.RawMessage(raw), runAt, maxAttempts)
+}
+
+// jsonEqual compares two JSON documents by value (key order and spacing ignored).
+func jsonEqual(a, b json.RawMessage) bool {
+	var va, vb any
+	if json.Unmarshal(a, &va) != nil || json.Unmarshal(b, &vb) != nil {
+		return string(a) == string(b)
+	}
+	ca, _ := json.Marshal(va)
+	cb, _ := json.Marshal(vb)
+	return string(ca) == string(cb)
+}
+
 func (l *LocalJobBackend) ClaimNext(_ context.Context, queueName string, now time.Time) (*Job, error) {
 	if queueName == "" {
 		queueName = "default"
@@ -315,7 +417,19 @@ func (l *LocalJobBackend) InspectJob(jobID int64) (Job, bool) {
 }
 
 func (l *LocalJobBackend) saveLocked() error {
-	// Retain completed jobs bounded to most recent 200 entries so file stays compact.
+	// Drop finished jobs past their retention window.
+	now := time.Now().UTC()
+	kept := l.jobs[:0]
+	for _, j := range l.jobs {
+		if (j.State == JobCompleted && j.RunAt.Before(now.Add(-completedJobRetention))) ||
+			(j.State == JobFailed && j.RunAt.Before(now.Add(-failedJobRetention))) {
+			continue
+		}
+		kept = append(kept, j)
+	}
+	l.jobs = kept
+
+	// Also bound completed jobs to the most recent 100 so the file stays compact.
 	if len(l.jobs) > 400 {
 		var trimmed []Job
 		completedSeen := 0
@@ -338,11 +452,7 @@ func (l *LocalJobBackend) saveLocked() error {
 	if err != nil {
 		return err
 	}
-	tmp := l.filePath + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, l.filePath)
+	return fsutil.WriteFileAtomic(l.filePath, raw, 0o600, 0o750)
 }
 
 func marshalJobPayload(payload any) (json.RawMessage, error) {

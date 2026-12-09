@@ -3,6 +3,8 @@
 **License:** GNU General Public License v3.0 (`GPL-3.0`)  
 **Status:** Baseline Architecture Blueprint (Clean-Room Specification)
 
+> **This document describes the target design, not v0.1.** Several parts (ACME TLS, roles and API keys, PostgreSQL as the source of truth, Landlock and seccomp, relays, analytics, restore, lookahead caching, the engine event channel) are not implemented yet. See the README sections *What works today*, *In progress* and *Roadmap* for the current state.
+
 ---
 
 ## 1. Executive Summary
@@ -239,10 +241,10 @@ Shostakovich is distributed under **GNU GPL-3.0**. Every binary package release 
 
 ## 10. Phased Implementation Roadmap & 7-Day RC Qualification
 
-1. **Phase 0 — Contracts & Skeleton:** Repo workspace layout (`engine/` Rust, `control/` Go, `web/` Vue 3 + TS, `packaging/`), IPC schema (Unix sockets), PostgreSQL baseline schema, license/dependency CI audit, and `nginx`/init templates.
+1. **Phase 0 — Contracts & Skeleton:** Repo workspace layout (`engine/` Rust, `control/` Go, web UI embedded in `control/`, `packaging/`), IPC schema (Unix sockets), PostgreSQL baseline schema, license/dependency CI audit, and `nginx`/init templates.
 2. **Phase 1 — End-to-End Vertical Slice:** Install inside FreeBSD VNET jail and Linux chroot (`rc.d`, `s6`, `dinit`, OpenRC, `systemd`) → Web/CLI owner claim (setup permanently disarmed) → create station → decode FLAC/WAV/MP3/M4A → stream MP3/Vorbis/AAC-LC via loopback Icecast + static HLS via `nginx` → verify zero listener drop across `shostakovich-control` restart.
 3. **Phase 2 — Audio Engine, DSP & Live DJ:** Gapless album playback, BS.1770 loudness scan, 2-play clipped-file quarantine, DRM detection, `master_me` + native broadcast DSP (`Classical` & `General Radio` presets), live DJ SNI/PUT ingress + WebDJ takeover/return, stream recording, and encoder-sharing toggle.
 4. **Phase 3 — Lua 5.4 Engine, Scheduling & Storage Locations:** Embedded `mlua` sandbox + 6 hook slots + event callbacks; IANA timezone/DST scheduler (`strict`/`finish-track`/`finish-album`/`fit`); listener requests & jingles; guided Off-Jail/Chroot UFS/ZFS/Linux storage workflows, in-place shared libraries, SFTP/WebDAV lookahead caching, and embedded bulk SFTP server.
-5. **Phase 4 — Full Platform Breadth:** RBAC & API keys, public player/embeds/on-demand, opt-in Metadata Services (MusicBrainz CAA, GnuDB, Last.fm), podcasts, Icecast relays, webhooks, and DB-IP Lite listener analytics.
+5. **Phase 4 — Full Platform Breadth:** RBAC & API keys, public player/embeds/on-demand, opt-in Metadata Services (MusicBrainz CAA, GnuDB, Last.fm), podcasts, Icecast relays, and DB-IP Lite listener analytics. (No outbound webhooks or social-media pushes, by design.)
 6. **Phase 5 — Operations, Migration & Packaging:** Backup/restore, zero-stream-drop package upgrades, AzuraCast dry-run importer + Liquidsoap-to-Lua cookbook, signed `pkg`/`DEB`/`RPM`/`PKGBUILD` + source distribution.
 7. **Phase 6 — Frozen 7-Day (168-Hour) RC Qualification:** Frozen release candidate runs continuously for **168 hours** across FreeBSD VNET jail (ZFS & UFS) and Linux chroot lanes under scheduled DST transitions, classical gapless suites, repeated DJ takeovers, control-plane restarts, and simulated mount/relay faults. Any code change resets the 168-hour clock.

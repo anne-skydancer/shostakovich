@@ -1,9 +1,47 @@
 # Shostakovich — Roadmap & Upcoming Work (`TODO.md`)
 
+## 0. Readiness Audit Remediation (9 Dec 2026 audit of `v0.1.0-r13`)
+
+**Stage 1: a private FreeBSD station that plays** (done in `v0.1.0-r14`)
+- [x] CI: Rust fmt, clippy and tests; Go vet and `-race` tests; shellcheck; FreeBSD 15.1 VM job; docs claims check
+- [x] Deep-copy station data in getters (fixes the concurrent map crash)
+- [x] Unique-temp atomic writes and a per-station materialise lock
+- [x] Library scans after web uploads without SFTP; coalesced scan jobs; finished jobs purged
+- [x] Validate public host at claim, DSP preset and timezone at station create
+- [x] Root `shostakovich-nginx-reload --watch` service; bootstrap wires the nginx `conf.d` include
+- [x] Runtime tree recreated at boot; crash-resume cursor kept in `/var/db/shostakovich`
+- [x] Runner finds `icecast` or `icecast2`, logs exits, backs off
+- [x] Icecast admin and source endpoints blocked at nginx
+- [x] Continuous soft-clipper knee; `snapshot.json` written `0600`; bounded live DJ headers and connections
+- [x] HTTP body limits and read deadlines; SFTP handshake deadline and lockout fixes
+- [x] README and docs aligned with what ships
+
+**Stage L: Linux packaging** (after Stage 2)
+- [ ] One chroot model (packages install into `/srv/shostakovich`); populate step; `dinit` order fix; init-managed runtime folders
+- [ ] Vendored release tarball (`cargo vendor` + `go mod vendor`); `debian/changelog`, `postinst`; RPM and Arch tags bumped; `.deb` build in CI
+- [ ] Linux chroot bootstrap: stop symlinking the nginx include into `/var/run`
+
+**Stage 2: a station that runs for weeks** (before the AzuraCast benchmark)
+- [ ] Streamed decoding with a bounded ring and gapless next-track preopen
+- [ ] Engine event channel and play history; periodic replanning; keep position by `unit_id`
+- [ ] Writer threads per mount and per ffmpeg child; Ogg reconnect with fresh headers; per-mount status
+- [ ] Windowed-sinc resampler per album; look-ahead true-peak limiter
+- [ ] Runner: graceful stop, Icecast restart on config change, stop removed stations, orphan protection
+- [ ] Storage verification outside the global lock; CLI talks to the daemon
+- [ ] `qualify --real` against installed services; 168-hour soak
+- [ ] Serve podcast audio from a folder nginx can read
+
+**Stage 3: a public release**
+- [ ] TLS (certificate paths, then ACME); Secure cookies
+- [ ] Roles: admin and per-station checks on every route
+- [ ] Login hardening: argon2id, rate limits, session expiry and logout, Origin checks
+- [ ] Secrets encrypted at rest; usable Last.fm key
+- [ ] Landlock and seccomp policies (or keep the claim out of the docs)
+
 ## 1. FreeBSD VNET Jail Deployment & Side-by-Side AzuraCast Evaluation
-- [ ] Run `poudriere bulk` on `bsdbuild` to publish `shostakovich-0.1.0.pkg` into the local FreeBSD 15.1 package repository.
-- [ ] Provision a dedicated FreeBSD 15.1 VNET jail (`ZFS` or `UFS`, isolated loopback + `sysvipc` for local PostgreSQL) and bootstrap via `packaging/freebsd/vnet-jail-bootstrap.sh`.
-- [ ] Benchmark side-by-side against the live AzuraCast reference instance:
+- [x] Run `poudriere bulk` on `bsdbuild` to publish `shostakovich-0.1.0.pkg` into the local FreeBSD 15.1 package repository.
+- [ ] Provision a dedicated FreeBSD 15.1 VNET jail (`ZFS` or `UFS`) and bootstrap via `packaging/freebsd/vnet-jail-bootstrap.sh` (install smoke test).
+- [ ] Benchmark side-by-side against the live AzuraCast reference instance (after Stage 2 streamed decoding):
   - Steady-state CPU, memory, and disk I/O footprint under multi-mount (`MP3` + `Ogg Vorbis` + `AAC-LC`) and adaptive `HLS` load.
   - Gapless classical/orchestral album playback, `Classical` BS.1770-4 loudness & True-Peak ceiling behavior, and `Classical & Acoustic Reference` MP3 psychoacoustic quality (`64`–`320 kbps`).
   - Day-to-day library upload (`Media › Music Files` browser drag-and-drop vs. SFTP port `2022`) and `Media › Playlists` (`Dynamic Folders` vs. `Library Selection List`) ergonomics.

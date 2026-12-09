@@ -21,8 +21,30 @@ import (
 
 type Config struct {
 	RuntimeDir string
+	// StateDir holds per-station state that must survive a reboot (the
+	// engine's crash-resume cursor). Empty keeps it in RuntimeDir.
+	StateDir   string
 	EngineBin  string
 	IcecastBin string
+}
+
+// ResolveIcecastBin finds the Icecast executable. An explicit path is used
+// as given. A bare name (or empty) is looked up on PATH, falling back from
+// "icecast" (FreeBSD, Arch, Fedora) to "icecast2" (Debian, Ubuntu).
+func ResolveIcecastBin(configured string) (string, error) {
+	if configured != "" && filepath.Base(configured) != configured {
+		return configured, nil
+	}
+	candidates := []string{"icecast", "icecast2"}
+	if configured != "" && configured != "icecast" && configured != "icecast2" {
+		candidates = []string{configured}
+	}
+	for _, name := range candidates {
+		if p, err := exec.LookPath(name); err == nil {
+			return p, nil
+		}
+	}
+	return "", fmt.Errorf("runner: no Icecast executable found on PATH (tried %v); pass --icecast-bin", candidates)
 }
 
 type managedStation struct {
@@ -43,8 +65,16 @@ func NewSupervisor(cfg Config) *Supervisor {
 	if cfg.EngineBin == "" {
 		cfg.EngineBin = "shostakovich-engine"
 	}
-	if cfg.IcecastBin == "" {
-		cfg.IcecastBin = "icecast"
+	if cfg.IcecastBin == "" || filepath.Base(cfg.IcecastBin) == cfg.IcecastBin {
+		if p, err := ResolveIcecastBin(cfg.IcecastBin); err == nil {
+			cfg.IcecastBin = p
+			fmt.Fprintf(os.Stderr, "shostakovich-runner: using Icecast at %s\n", p)
+		} else {
+			fmt.Fprintf(os.Stderr, "shostakovich-runner: %v\n", err)
+			if cfg.IcecastBin == "" {
+				cfg.IcecastBin = "icecast"
+			}
+		}
 	}
 	return &Supervisor{
 		cfg:      cfg,
@@ -155,17 +185,32 @@ func (s *Supervisor) runStationWorkers(ctx context.Context, ms *managedStation) 
 	// 2. Per-station Rust audio engine supervisor
 	go func() {
 		defer wg.Done()
-		keepAliveLoop(ctx, s.cfg.EngineBin, []string{
+		engineArgs := []string{
 			"--station", ms.slug,
 			"--runtime-dir", s.cfg.RuntimeDir,
 			"--snapshot", filepath.Join(ms.stationDir, "snapshot.json"),
-		})
+		}
+		if s.cfg.StateDir != "" {
+			engineArgs = append(engineArgs, "--state-dir", s.cfg.StateDir)
+		}
+		keepAliveLoop(ctx, s.cfg.EngineBin, engineArgs)
 	}()
 
 	wg.Wait()
 }
 
+// keepAliveLoop runs bin until ctx ends, restarting it when it exits. Every
+// failure is logged with its cause, and restarts back off from 1.5 s to 60 s
+// so a missing binary or a crash loop does not spin; the delay resets once a
+// process has stayed up for five minutes.
 func keepAliveLoop(ctx context.Context, bin string, args []string) {
+	const (
+		minBackoff = 1500 * time.Millisecond
+		maxBackoff = 60 * time.Second
+		stableRun  = 5 * time.Minute
+	)
+	backoff := minBackoff
+	name := filepath.Base(bin)
 	for {
 		if ctx.Err() != nil {
 			return
@@ -173,13 +218,28 @@ func keepAliveLoop(ctx context.Context, bin string, args []string) {
 		cmd := exec.CommandContext(ctx, bin, args...)
 		cmd.Stdout = os.Stdout
 		cmd.Stderr = os.Stderr
-		_ = cmd.Run()
+		started := time.Now()
+		err := cmd.Run()
+		if ctx.Err() != nil {
+			return
+		}
+		if time.Since(started) >= stableRun {
+			backoff = minBackoff
+		}
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "shostakovich-runner: %s exited after %s: %v; restarting in %s\n",
+				name, time.Since(started).Round(time.Millisecond), err, backoff)
+		} else {
+			fmt.Fprintf(os.Stderr, "shostakovich-runner: %s exited cleanly after %s; restarting in %s\n",
+				name, time.Since(started).Round(time.Millisecond), backoff)
+		}
 
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(1500 * time.Millisecond):
+		case <-time.After(backoff):
 		}
+		backoff = min(backoff*2, maxBackoff)
 	}
 }
 

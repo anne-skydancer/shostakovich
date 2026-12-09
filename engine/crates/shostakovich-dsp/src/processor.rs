@@ -495,19 +495,88 @@ fn db_to_lin(db: f32) -> f32 {
     10.0_f32.powf(db / 20.0)
 }
 
+/// Soft knee as a fraction of the ceiling: linear below, tanh-shaped above.
+const SOFT_CLIP_KNEE: f32 = 0.75;
+
+/// Soft clipper with a continuous, smooth knee.
+///
+/// Below `knee * ceiling` the signal passes unchanged. Above it the excess is
+/// compressed with `tanh`, scaled so the curve joins the linear part with the
+/// same value and slope (1.0) and approaches, but never reaches, `ceiling`.
+/// The previous version switched straight to `ceiling * tanh(x / ceiling)`,
+/// which drops from 0.75 to about 0.635 of the ceiling at the knee: an audible
+/// discontinuity on loud material.
 #[inline]
 fn soft_clip(x: f32, ceiling: f32) -> f32 {
+    let k = SOFT_CLIP_KNEE;
     let norm = x / ceiling;
-    if norm.abs() <= 0.75 {
+    let mag = norm.abs();
+    if mag <= k {
         x
     } else {
-        ceiling * norm.tanh()
+        let span = 1.0 - k;
+        let shaped = k + span * ((mag - k) / span).tanh();
+        ceiling * shaped.copysign(norm)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn soft_clip_is_continuous_monotonic_and_bounded() {
+        let c = db_to_lin(-1.0);
+        let k = SOFT_CLIP_KNEE * c;
+        // Continuous in value at the knee (the old curve jumped by ~0.115·c).
+        let eps = 1e-5;
+        assert!((soft_clip(k - eps, c) - soft_clip(k + eps, c)).abs() < 1e-4);
+        // Continuous in slope: just above the knee it still passes ~1:1.
+        let slope = (soft_clip(k + 1e-3, c) - soft_clip(k, c)) / 1e-3;
+        assert!((slope - 1.0).abs() < 0.01, "slope at knee {slope}");
+
+        let mut prev = f32::NEG_INFINITY;
+        for i in -4000..=4000 {
+            let x = i as f32 / 1000.0; // −4 … +4, well past the ceiling
+            let y = soft_clip(x, c);
+            assert!(y >= prev - 1e-7, "not monotonic at {x}");
+            assert!(y.abs() < c + 1e-6, "exceeds ceiling at {x}: {y}");
+            assert_eq!(soft_clip(-x, c), -y, "not odd-symmetric at {x}");
+            prev = y;
+        }
+        // Below the knee it is exactly transparent.
+        assert_eq!(soft_clip(0.5 * c, c), 0.5 * c);
+    }
+
+    /// A sine peaking just above the knee must come out nearly undistorted.
+    /// With the old discontinuous curve this measured about 8 % THD.
+    #[test]
+    fn soft_clip_adds_little_distortion_just_above_the_knee() {
+        let c = db_to_lin(-1.0);
+        let n = 4800; // 100 cycles of 1 kHz at 48 kHz
+        let cycles = 100.0;
+        let amp = 0.8 * c;
+        let out: Vec<f32> = (0..n)
+            .map(|i| {
+                let ph = 2.0 * std::f32::consts::PI * cycles * i as f32 / n as f32;
+                soft_clip(amp * ph.sin(), c)
+            })
+            .collect();
+        let bin = |h: f32| -> f32 {
+            let (mut re, mut im) = (0.0f64, 0.0f64);
+            for (i, &s) in out.iter().enumerate() {
+                let ph =
+                    2.0 * std::f64::consts::PI * f64::from(h) * cycles as f64 * i as f64 / n as f64;
+                re += f64::from(s) * ph.cos();
+                im += f64::from(s) * ph.sin();
+            }
+            (re * re + im * im).sqrt() as f32
+        };
+        let fundamental = bin(1.0);
+        let harmonics: f32 = (2..=9).map(|h| bin(h as f32).powi(2)).sum::<f32>().sqrt();
+        let thd = harmonics / fundamental;
+        assert!(thd < 0.005, "THD {:.3}% too high", thd * 100.0);
+    }
 
     fn rms_db(stereo: &[f32]) -> f32 {
         let sum_sq: f32 = stereo.iter().map(|s| s * s).sum();

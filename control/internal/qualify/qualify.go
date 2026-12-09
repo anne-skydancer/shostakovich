@@ -127,7 +127,7 @@ func Run(parentCtx context.Context, opts Options) (*Report, error) {
 
 	icecastBin := opts.IcecastBin
 	if icecastBin == "" {
-		if p, lookErr := exec.LookPath("icecast"); lookErr == nil {
+		if p, lookErr := runner.ResolveIcecastBin(""); lookErr == nil {
 			icecastBin = p
 		}
 	}
@@ -423,7 +423,7 @@ func Run(parentCtx context.Context, opts Options) (*Report, error) {
 		Enabled: true,
 		Port:    int(sftpPort),
 		HostKey: sftpSrv.HostAuthorizedKeyLine(),
-	}, nil)
+	})
 
 	// Launch real `shostakovich-engine` process!
 	snapPath := filepath.Join(stDir, "snapshot.json")
