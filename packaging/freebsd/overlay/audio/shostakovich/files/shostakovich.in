@@ -7,6 +7,8 @@
 #
 # Add to /etc/rc.conf (or `sysrc shostakovich_enable="YES"`):
 #   shostakovich_enable="YES"
+#   shostakovich_sftp_listen=":2022"
+#   shostakovich_public_host="radio.example.org"
 
 . /etc/rc.subr
 
@@ -18,13 +20,19 @@ load_rc_config $name
 : ${shostakovich_enable:="NO"}
 : ${shostakovich_user:="%%USERS%%"}
 : ${shostakovich_group:="%%GROUPS%%"}
+: ${shostakovich_data_dir:="/var/db/shostakovich"}
 : ${shostakovich_runtime_dir:="/var/run/shostakovich"}
+: ${shostakovich_sftp_listen:=":2022"}
+: ${shostakovich_public_host:="localhost"}
 
 pidfile="${shostakovich_runtime_dir}/shostakovich-control.pid"
 runner_pidfile="${shostakovich_runtime_dir}/shostakovich-runner.pid"
 
 control_bin="%%PREFIX%%/bin/shostakovich-control"
 runner_bin="%%PREFIX%%/bin/shostakovich-runner"
+engine_bin="%%PREFIX%%/bin/shostakovich-engine"
+icecast_bin="%%PREFIX%%/bin/icecast"
+svc_path="/sbin:/bin:/usr/sbin:/usr/bin:%%PREFIX%%/sbin:%%PREFIX%%/bin"
 
 start_precmd="shostakovich_prestart"
 start_cmd="shostakovich_start"
@@ -32,16 +40,25 @@ stop_cmd="shostakovich_stop"
 
 shostakovich_prestart()
 {
-    install -d -o "${shostakovich_user}" -g "${shostakovich_group}" -m 0750 "${shostakovich_runtime_dir}"
+    install -d -o "${shostakovich_user}" -g "${shostakovich_group}" -m 0750 "${shostakovich_data_dir}"
+    install -d -o "${shostakovich_user}" -g "${shostakovich_group}" -m 0755 "${shostakovich_runtime_dir}"
 }
 
 shostakovich_start()
 {
     echo "Starting shostakovich-runner and shostakovich-control."
-    /usr/sbin/daemon -r -P "${runner_pidfile}" -u "${shostakovich_user}" \
-        "${runner_bin}" --runtime-dir "${shostakovich_runtime_dir}"
-    /usr/sbin/daemon -r -P "${pidfile}" -u "${shostakovich_user}" \
-        "${control_bin}" --runtime-dir "${shostakovich_runtime_dir}"
+    /usr/bin/env PATH="${svc_path}" /usr/sbin/daemon -r -P "${runner_pidfile}" -u "${shostakovich_user}" \
+        "${runner_bin}" \
+        --runtime-dir "${shostakovich_runtime_dir}" \
+        --engine-bin "${engine_bin}" \
+        --icecast-bin "${icecast_bin}"
+    /usr/bin/env PATH="${svc_path}" /usr/sbin/daemon -r -P "${pidfile}" -u "${shostakovich_user}" \
+        "${control_bin}" \
+        --data-dir "${shostakovich_data_dir}" \
+        --runtime-dir "${shostakovich_runtime_dir}" \
+        --engine-bin "${engine_bin}" \
+        --sftp-listen "${shostakovich_sftp_listen}" \
+        --public-host "${shostakovich_public_host}"
 }
 
 shostakovich_stop()

@@ -53,6 +53,8 @@ fi
 
 sysrc nginx_enable="YES"
 sysrc shostakovich_enable="YES"
+sysrc shostakovich_sftp_listen=":2022"
+sysrc shostakovich_public_host="${PUBLIC_HOST}"
 
 echo "==> Starting Shostakovich services via FreeBSD rc.d..."
 service shostakovich start || service shostakovich restart
