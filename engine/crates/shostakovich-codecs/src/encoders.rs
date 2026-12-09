@@ -87,7 +87,7 @@ impl AudioEncoder for RustyMp3StreamEncoder {
         pcm_48k_stereo: &[f32],
         out: &mut Vec<u8>,
     ) -> Result<(), String> {
-        for frame in pcm_48k_stereo.chunks_exact(2) {
+        for frame in pcm_48k_stereo.as_chunks::<2>().0 {
             self.left_stage.push(frame[0]);
             self.right_stage.push(frame[1]);
         }
@@ -440,10 +440,10 @@ impl FfmpegAacAdtsStreamEncoder {
                     if n == 0 {
                         break;
                     }
-                    if let Ok(mut guard) = sink.lock() {
-                        if guard.len() < 2 * 1024 * 1024 {
-                            guard.extend_from_slice(&buf[..n]);
-                        }
+                    if let Ok(mut guard) = sink.lock()
+                        && guard.len() < 2 * 1024 * 1024
+                    {
+                        guard.extend_from_slice(&buf[..n]);
                     }
                 }
             })
@@ -486,11 +486,11 @@ impl AudioEncoder for FfmpegAacAdtsStreamEncoder {
             .write_all(&self.pcm_byte_scratch)
             .map_err(|e| format!("ffmpeg ADTS stdin write: {e}"))?;
 
-        if let Ok(mut guard) = self.adts_sink.lock() {
-            if !guard.is_empty() {
-                out.extend_from_slice(&guard);
-                guard.clear();
-            }
+        if let Ok(mut guard) = self.adts_sink.lock()
+            && !guard.is_empty()
+        {
+            out.extend_from_slice(&guard);
+            guard.clear();
         }
         Ok(())
     }

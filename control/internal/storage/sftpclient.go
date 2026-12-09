@@ -18,9 +18,9 @@ import (
 
 // SFTPClient implements RemoteBackend over pure-Go SSH/SFTP (`golang.org/x/crypto/ssh` + `pkg/sftp`).
 type SFTPClient struct {
-	addr       string
-	basePath   string
-	sshConfig  *ssh.ClientConfig
+	addr      string
+	basePath  string
+	sshConfig *ssh.ClientConfig
 }
 
 func NewSFTPClient(cfg RemoteConfig) (*SFTPClient, error) {

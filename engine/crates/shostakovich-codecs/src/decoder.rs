@@ -64,10 +64,10 @@ impl From<std::io::Error> for DecodeError {
 /// Inspects the leading container header bytes of an MP4/M4A/M4P file for FairPlay
 /// or ISO CENC DRM sample-entry boxes (`drms`, `enca`, `sinf`, `schm`).
 pub fn looks_drm_encrypted(ext_hint: Option<&str>, header_prefix: &[u8]) -> bool {
-    if let Some(ext) = ext_hint {
-        if ext.eq_ignore_ascii_case("m4p") {
-            return true;
-        }
+    if let Some(ext) = ext_hint
+        && ext.eq_ignore_ascii_case("m4p")
+    {
+        return true;
     }
     // Check ISO BMFF `ftyp` + protection atoms (`drms` = Apple FairPlay audio, `enca` = encrypted audio)
     let is_isobmff = header_prefix.windows(4).any(|w| w == b"ftyp");
@@ -143,7 +143,12 @@ where
     let mss = MediaSourceStream::new(Box::new(source), Default::default());
 
     let mut format = symphonia::default::get_probe()
-        .probe(&hint, mss, FormatOptions::default(), MetadataOptions::default())
+        .probe(
+            &hint,
+            mss,
+            FormatOptions::default(),
+            MetadataOptions::default(),
+        )
         .map_err(|e| DecodeError::Format(e.to_string()))?;
 
     let (track_id, audio_params) = format
@@ -301,9 +306,8 @@ fn decode_media_source_to_48k_stereo(
                 source_rate = pkt_rate;
                 source_channels = pkt_ch;
 
-                let rs = resampler.get_or_insert_with(|| {
-                    StereoResampler::new(pkt_rate, ENGINE_SAMPLE_RATE_HZ)
-                });
+                let rs = resampler
+                    .get_or_insert_with(|| StereoResampler::new(pkt_rate, ENGINE_SAMPLE_RATE_HZ));
 
                 raw_interleaved.clear();
                 decoded.copy_to_vec_interleaved::<f32>(&mut raw_interleaved);

@@ -41,15 +41,15 @@ type PlaylistScope struct {
 
 // ScheduleRule defines a timezone-aware recurring window for a Playlist.
 type ScheduleRule struct {
-	RecurrenceKind  RecurrenceKind `json:"recurrence_kind"`             // "daily", "weekly", "monthly_nth_weekday", "monthly_day", "once"
-	StartTimeLocal  string         `json:"start_time_local"`            // "HH:MM" (24-hour local station clock)
-	EndTimeLocal    string         `json:"end_time_local"`              // "HH:MM" (if <= StartTimeLocal, crosses midnight into next day)
-	DaysOfWeekMask  uint8          `json:"days_of_week_mask,omitempty"` // bit 0=Sun, 1=Mon .. 6=Sat; 0 or 127 = all days
-	WeekInterval    int            `json:"week_interval,omitempty"`     // >=1 (e.g. 2 for biweekly anchored at StartDate)
-	NthWeekday      int            `json:"nth_weekday,omitempty"`       // 1..5 or -1 (last weekday of month)
-	DayOfMonth      int            `json:"day_of_month,omitempty"`      // 1..31
-	StartDate       string         `json:"start_date,omitempty"`        // optional "YYYY-MM-DD"
-	EndDate         string         `json:"end_date,omitempty"`          // optional "YYYY-MM-DD"
+	RecurrenceKind RecurrenceKind `json:"recurrence_kind"`             // "daily", "weekly", "monthly_nth_weekday", "monthly_day", "once"
+	StartTimeLocal string         `json:"start_time_local"`            // "HH:MM" (24-hour local station clock)
+	EndTimeLocal   string         `json:"end_time_local"`              // "HH:MM" (if <= StartTimeLocal, crosses midnight into next day)
+	DaysOfWeekMask uint8          `json:"days_of_week_mask,omitempty"` // bit 0=Sun, 1=Mon .. 6=Sat; 0 or 127 = all days
+	WeekInterval   int            `json:"week_interval,omitempty"`     // >=1 (e.g. 2 for biweekly anchored at StartDate)
+	NthWeekday     int            `json:"nth_weekday,omitempty"`       // 1..5 or -1 (last weekday of month)
+	DayOfMonth     int            `json:"day_of_month,omitempty"`      // 1..31
+	StartDate      string         `json:"start_date,omitempty"`        // optional "YYYY-MM-DD"
+	EndDate        string         `json:"end_date,omitempty"`          // optional "YYYY-MM-DD"
 }
 
 // Playlist represents a Broadcast-Unit playlist with priority tier, weight,
@@ -72,9 +72,9 @@ type Playlist struct {
 	Scopes                     []PlaylistScope `json:"scopes,omitempty"`
 	// TrackPaths lists explicitly curated track relative paths (e.g. "Verdi/Aida/1-01 Prelude.flac")
 	// in operator-defined sequence. Can be used standalone for hand-curated shows or combined with Scopes.
-	TrackPaths                 []string        `json:"track_paths,omitempty"`
-	Schedules                  []ScheduleRule  `json:"schedules,omitempty"`
-	SequentialCursor           int             `json:"sequential_cursor,omitempty"`
+	TrackPaths       []string       `json:"track_paths,omitempty"`
+	Schedules        []ScheduleRule `json:"schedules,omitempty"`
+	SequentialCursor int            `json:"sequential_cursor,omitempty"`
 }
 
 // PlayHistoryEntry records a recently aired track or album for anti-repeat cooldowns.
@@ -471,14 +471,14 @@ func scopeMatchesAlbum(sc PlaylistScope, alb AlbumFolder) bool {
 }
 
 // PlanBroadcastUnits generates `unitCount` autonomous Broadcast Units starting at `now`:
-//   1. Filters active non-jingle playlists at each simulated unit timestamp.
-//   2. Enforces strict Priority Tiers (highest active priority wins 100%).
-//   3. Weighs equal-priority playlists proportionally by Weight.
-//   4. Selects either a whole ordered AlbumFolder (Album Shuffle / Album Sequential)
-//      or a single Track (Track Shuffle / Track Sequential) with anti-repeat cooldowns
-//      and zero-dead-air relaxation.
-//   5. Inserts jingle/station-ID intermission units strictly *between* Broadcast Units
-//      (never mid-album!).
+//  1. Filters active non-jingle playlists at each simulated unit timestamp.
+//  2. Enforces strict Priority Tiers (highest active priority wins 100%).
+//  3. Weighs equal-priority playlists proportionally by Weight.
+//  4. Selects either a whole ordered AlbumFolder (Album Shuffle / Album Sequential)
+//     or a single Track (Track Shuffle / Track Sequential) with anti-repeat cooldowns
+//     and zero-dead-air relaxation.
+//  5. Inserts jingle/station-ID intermission units strictly *between* Broadcast Units
+//     (never mid-album!).
 func PlanBroadcastUnits(
 	cat LibraryCatalog,
 	playlists []Playlist,

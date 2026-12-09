@@ -310,14 +310,7 @@ impl BroadcastProcessor {
         let mb_comp = [
             BandCompressor::new(-20.0, 3.0, 1.0, 18.0, 180.0, sr),
             BandCompressor::new(-21.0, 2.8, 1.2, 12.0, 150.0, sr),
-            BandCompressor::new(
-                -22.0,
-                3.2,
-                if is_talk { 2.5 } else { 1.5 },
-                6.0,
-                110.0,
-                sr,
-            ),
+            BandCompressor::new(-22.0, 3.2, if is_talk { 2.5 } else { 1.5 }, 6.0, 110.0, sr),
             BandCompressor::new(-24.0, 3.0, 1.0, 4.0, 90.0, sr),
         ];
 
@@ -364,7 +357,7 @@ impl BroadcastProcessor {
         let gate_thresh_lin = db_to_lin(self.cfg.gate_threshold_dbfs);
         let agc_freeze_sq = gate_thresh_lin * gate_thresh_lin;
 
-        for frame in stereo.chunks_exact_mut(2) {
+        for frame in stereo.as_chunks_mut::<2>().0 {
             let mut l = if frame[0].is_finite() {
                 frame[0] * static_gain_linear
             } else {
@@ -574,7 +567,9 @@ mod tests {
 
         let tail = &sub_out_of_phase[frames..];
         let max_side = tail
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|f| (0.5 * (f[0] - f[1])).abs())
             .fold(0.0_f32, f32::max);
         assert!(

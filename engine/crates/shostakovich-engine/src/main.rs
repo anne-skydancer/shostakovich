@@ -16,11 +16,10 @@ mod waveform;
 
 use analyzer::analyze_library_directory;
 use livedj::{LiveDjBridge, LiveDjCrossfader, spawn_loopback_dj_listener};
-use waveform::compute_file_waveform;
 use shostakovich_codecs::decoder::decode_file_to_48k_stereo;
 use shostakovich_codecs::encoders::{
-    FfmpegAacAdtsStreamEncoder, HlsVariantPackager, OxiVorbisStreamEncoder,
-    new_mp3_stream_encoder, write_hls_master_playlist,
+    FfmpegAacAdtsStreamEncoder, HlsVariantPackager, OxiVorbisStreamEncoder, new_mp3_stream_encoder,
+    write_hls_master_playlist,
 };
 use shostakovich_codecs::icecast::{IcecastMountConfig, IcecastSourceClient};
 use shostakovich_codecs::{AudioEncoder, Mp3EncoderBackend, OutputCodec};
@@ -47,6 +46,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
+use waveform::compute_file_waveform;
 
 /// Shared control bridge between the Unix-socket IPC thread, Live DJ listener,
 /// and the real-time `48 kHz` render loop.
@@ -107,22 +107,21 @@ pub fn handle_rpc_request(state: &EngineSharedState, req: JsonRpcRequest) -> Jso
         "engine.apply_snapshot" => match serde_json::from_value::<StationSnapshot>(req.params) {
             Ok(new_snap) => {
                 // Validate any enabled Lua hooks in a staging VM before activating!
-                if new_snap.lua_hooks.iter().any(|h| h.is_enabled) {
-                    if let Err(lua_err) = LuaStationRuntime::validate_staging(
+                if new_snap.lua_hooks.iter().any(|h| h.is_enabled)
+                    && let Err(lua_err) = LuaStationRuntime::validate_staging(
                         &new_snap.lua_hooks,
                         LuaSandboxLimits::default(),
-                    ) {
-                        return JsonRpcResponse::err(
-                            req.id,
-                            -32002,
-                            format!("lua staging validation rejected snapshot: {lua_err}"),
-                        );
-                    }
+                    )
+                {
+                    return JsonRpcResponse::err(
+                        req.id,
+                        -32002,
+                        format!("lua staging validation rejected snapshot: {lua_err}"),
+                    );
                 }
-                if let Err(e) = write_atomic_json(
-                    &state.runtime_station_dir.join("snapshot.json"),
-                    &new_snap,
-                ) {
+                if let Err(e) =
+                    write_atomic_json(&state.runtime_station_dir.join("snapshot.json"), &new_snap)
+                {
                     return JsonRpcResponse::err(
                         req.id,
                         -32001,
@@ -136,10 +135,12 @@ pub fn handle_rpc_request(state: &EngineSharedState, req: JsonRpcRequest) -> Jso
             Err(e) => JsonRpcResponse::err(req.id, -32602, format!("invalid snapshot: {e}")),
         },
         "engine.validate_lua" => match serde_json::from_value::<Vec<LuaHookScript>>(req.params) {
-            Ok(hooks) => match LuaStationRuntime::validate_staging(&hooks, LuaSandboxLimits::default()) {
-                Ok(()) => JsonRpcResponse::ok(req.id, serde_json::json!({ "valid": true })),
-                Err(e) => JsonRpcResponse::err(req.id, -32002, e),
-            },
+            Ok(hooks) => {
+                match LuaStationRuntime::validate_staging(&hooks, LuaSandboxLimits::default()) {
+                    Ok(()) => JsonRpcResponse::ok(req.id, serde_json::json!({ "valid": true })),
+                    Err(e) => JsonRpcResponse::err(req.id, -32002, e),
+                }
+            }
             Err(e) => JsonRpcResponse::err(req.id, -32602, format!("invalid lua hooks array: {e}")),
         },
         "engine.queue_next" => match serde_json::from_value::<BroadcastUnit>(req.params) {
@@ -446,7 +447,8 @@ pub fn run_broadcast_loop(state: Arc<EngineSharedState>, max_quanta_for_test: Op
     let mut dj_crossfader = LiveDjCrossfader::new(snap.dj_crossfade_ms);
 
     let lua_worker = LuaAsyncWorker::spawn(snap.lua_hooks.clone(), LuaSandboxLimits::default());
-    let mut metadata_lua = LuaStationRuntime::new(&snap.lua_hooks, LuaSandboxLimits::default()).ok();
+    let mut metadata_lua =
+        LuaStationRuntime::new(&snap.lua_hooks, LuaSandboxLimits::default()).ok();
 
     // Crash / reboot recovery: restore committed active BroadcastUnit (e.g. Act III of Aida) if present!
     let restored = load_persisted_cursor(&state.runtime_station_dir);
@@ -467,10 +469,8 @@ pub fn run_broadcast_loop(state: Arc<EngineSharedState>, max_quanta_for_test: Op
     let mut pause_samples_remaining: usize = 0;
     let mut was_live_dj = false;
 
-    let initial_np = snap.build_now_playing(
-        None,
-        state.samples_rendered_48k.load(Ordering::Relaxed),
-    );
+    let initial_np =
+        snap.build_now_playing(None, state.samples_rendered_48k.load(Ordering::Relaxed));
     let _ = write_atomic_json(
         &state.runtime_station_dir.join("public/nowplaying.json"),
         &initial_np,
@@ -480,10 +480,10 @@ pub fn run_broadcast_loop(state: Arc<EngineSharedState>, max_quanta_for_test: Op
     let mut quanta_emitted: u64 = 0;
 
     while !state.shutdown_requested.load(Ordering::Acquire) {
-        if let Some(limit) = max_quanta_for_test {
-            if quanta_emitted >= limit {
-                break;
-            }
+        if let Some(limit) = max_quanta_for_test
+            && quanta_emitted >= limit
+        {
+            break;
         }
 
         // Apply newly pushed snapshot while strictly preserving any active committed Album Unit!
@@ -580,9 +580,9 @@ pub fn run_broadcast_loop(state: Arc<EngineSharedState>, max_quanta_for_test: Op
                             let g_out = theta.cos();
                             let g_in = theta.sin();
                             let s0 = f_idx * 2;
-                            samples[s0] =
-                                (outgoing_xfade_tail[s0] * g_out + samples[s0] * gain * g_in)
-                                    / gain.max(1e-6);
+                            samples[s0] = (outgoing_xfade_tail[s0] * g_out
+                                + samples[s0] * gain * g_in)
+                                / gain.max(1e-6);
                             samples[s0 + 1] = (outgoing_xfade_tail[s0 + 1] * g_out
                                 + samples[s0 + 1] * gain * g_in)
                                 / gain.max(1e-6);
@@ -705,10 +705,8 @@ pub fn run_broadcast_loop(state: Arc<EngineSharedState>, max_quanta_for_test: Op
         if is_live_now != was_live_dj {
             was_live_dj = is_live_now;
             if is_live_now {
-                let mut np = snap.build_now_playing(
-                    None,
-                    state.samples_rendered_48k.load(Ordering::Relaxed),
-                );
+                let mut np = snap
+                    .build_now_playing(None, state.samples_rendered_48k.load(Ordering::Relaxed));
                 np.is_live_dj = true;
                 np.live_dj_name = dj_name.clone();
                 np.now_playing_artist = dj_name.clone();
@@ -755,10 +753,10 @@ fn handle_ipc_stream<S: Read + Write>(state: &EngineSharedState, mut stream: S) 
             Ok(req) => handle_rpc_request(state, req),
             Err(e) => JsonRpcResponse::err(None, -32700, format!("parse error: {e}")),
         };
-        if let Ok(bytes) = serde_json::to_vec(&resp) {
-            if write_frame(&mut stream, &bytes).is_err() {
-                break;
-            }
+        if let Ok(bytes) = serde_json::to_vec(&resp)
+            && write_frame(&mut stream, &bytes).is_err()
+        {
+            break;
         }
         if state.shutdown_requested.load(Ordering::Acquire) {
             break;
@@ -857,9 +855,7 @@ fn main() -> ExitCode {
 
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!("Usage:");
-        println!(
-            "  shostakovich-engine --station <slug> --runtime-dir <path> [--snapshot <file>]"
-        );
+        println!("  shostakovich-engine --station <slug> --runtime-dir <path> [--snapshot <file>]");
         println!("  shostakovich-engine --analyze-library <media-dir>");
         println!("  shostakovich-engine --waveform <audio-file> [--buckets <16..2048>]");
         println!(
@@ -1238,29 +1234,26 @@ mod tests {
             write_test_wav_48k_stereo(p, RENDER_QUANTUM_FRAMES * 2);
         }
 
-        let mk_track = |id: u64,
-                        path: &Path,
-                        title: &str,
-                        artist: &str,
-                        album: &str,
-                        disc: u16,
-                        trk: u32| QueuedTrack {
-            media_id: id,
-            file_path: path.to_string_lossy().into_owned(),
-            title: title.into(),
-            artist: artist.into(),
-            album: album.into(),
-            disc_number: disc,
-            track_number: trk,
-            track_lufs: Some(-18.0),
-            album_lufs: Some(-18.0),
-            is_encrypted: false,
-            is_clipped: false,
-            clipped_play_count: 0,
-            cue_in_frames_48k: None,
-            cue_out_frames_48k: None,
-            crossfade_ms: None,
-        };
+        let mk_track =
+            |id: u64, path: &Path, title: &str, artist: &str, album: &str, disc: u16, trk: u32| {
+                QueuedTrack {
+                    media_id: id,
+                    file_path: path.to_string_lossy().into_owned(),
+                    title: title.into(),
+                    artist: artist.into(),
+                    album: album.into(),
+                    disc_number: disc,
+                    track_number: trk,
+                    track_lufs: Some(-18.0),
+                    album_lufs: Some(-18.0),
+                    is_encrypted: false,
+                    is_clipped: false,
+                    clipped_play_count: 0,
+                    cue_in_frames_48k: None,
+                    cue_out_frames_48k: None,
+                    crossfade_ms: None,
+                }
+            };
 
         let aida_unit = BroadcastUnit {
             unit_id: "album:main:Verdi/Aida".into(),

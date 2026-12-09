@@ -118,7 +118,16 @@ impl LuaStationRuntime {
         // Strip raw file-loading base globals (`dofile`, `loadfile`) while keeping pure expression execution.
         {
             let globals = lua.globals();
-            for forbidden in ["dofile", "loadfile", "collectgarbage", "os", "io", "debug", "package", "require"] {
+            for forbidden in [
+                "dofile",
+                "loadfile",
+                "collectgarbage",
+                "os",
+                "io",
+                "debug",
+                "package",
+                "require",
+            ] {
                 let _ = globals.set(forbidden, Value::Nil);
             }
         }
@@ -233,7 +242,10 @@ impl LuaStationRuntime {
     }
 
     /// Validates a bundle of hook scripts inside an isolated staging VM without touching any live station.
-    pub fn validate_staging(hooks: &[LuaHookScript], limits: LuaSandboxLimits) -> Result<(), String> {
+    pub fn validate_staging(
+        hooks: &[LuaHookScript],
+        limits: LuaSandboxLimits,
+    ) -> Result<(), String> {
         let _staging = Self::new(hooks, limits)?;
         Ok(())
     }
@@ -353,7 +365,10 @@ impl LuaAsyncWorker {
                     }
                     LuaWorkerEvent::TrackStarted(ctx) => {
                         if let Some(ref rt) = runtime {
-                            rt.fire_event("on_track_start", &format!("{} - {}", ctx.artist, ctx.title));
+                            rt.fire_event(
+                                "on_track_start",
+                                &format!("{} - {}", ctx.artist, ctx.title),
+                            );
                         }
                     }
                     LuaWorkerEvent::DjConnected(dj) => {
@@ -498,6 +513,9 @@ mod tests {
                 deadline_ms: 50,
             },
         );
-        assert!(err.is_err(), "expected 512 KiB memory cap to reject string-doubling bomb");
+        assert!(
+            err.is_err(),
+            "expected 512 KiB memory cap to reject string-doubling bomb"
+        );
     }
 }

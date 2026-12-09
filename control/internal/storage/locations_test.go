@@ -63,7 +63,7 @@ func TestWebDAVListAndLookaheadCachePinsActiveAlbumUnits(t *testing.T) {
 
 	// Spin up an RFC 4918 WebDAV test server hosting Verdi/Aida and Queen/Innuendo
 	files := map[string][]byte{
-		"/music/Verdi/Aida/1 - 01 Prelude.flac": []byte("aida-prelude-bytes-123456"), // 25 bytes
+		"/music/Verdi/Aida/1 - 01 Prelude.flac":    []byte("aida-prelude-bytes-123456"),   // 25 bytes
 		"/music/Queen/Innuendo/01 - Innuendo.flac": []byte("queen-innuendo-bytes-123456"), // 27 bytes
 	}
 	davSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

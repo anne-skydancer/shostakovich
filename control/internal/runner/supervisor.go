@@ -26,11 +26,11 @@ type Config struct {
 }
 
 type managedStation struct {
-	slug         string
-	stationDir   string
-	lastSnapMod  time.Time
-	cancel       context.CancelFunc
-	done         chan struct{}
+	slug        string
+	stationDir  string
+	lastSnapMod time.Time
+	cancel      context.CancelFunc
+	done        chan struct{}
 }
 
 type Supervisor struct {

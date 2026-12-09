@@ -140,7 +140,7 @@ impl Bs1770Meter {
 
     /// Feeds interleaved `48 kHz` stereo `f32` PCM samples into the meter.
     pub fn push_interleaved_48k_stereo(&mut self, samples: &[f32]) {
-        for frame in samples.chunks_exact(2) {
+        for frame in samples.as_chunks::<2>().0 {
             let l = if frame[0].is_finite() { frame[0] } else { 0.0 };
             let r = if frame[1].is_finite() { frame[1] } else { 0.0 };
 
@@ -208,8 +208,8 @@ impl Bs1770Meter {
                 self.subwin_count += 1;
 
                 if self.subwin_count >= SUBWINDOWS_PER_BLOCK {
-                    let block_power = self.subwindows.iter().sum::<f64>()
-                        / (SUBWINDOWS_PER_BLOCK as f64);
+                    let block_power =
+                        self.subwindows.iter().sum::<f64>() / (SUBWINDOWS_PER_BLOCK as f64);
                     self.block_powers.push(block_power);
                 }
             }
@@ -221,7 +221,8 @@ impl Bs1770Meter {
     /// or jingles still receive a valid loudness figure.
     pub fn finish(mut self) -> LoudnessMeasurement {
         if self.block_powers.is_empty() && self.total_frames > 0 {
-            let total_sub_energy: f64 = self.subwindows.iter().sum::<f64>() * (STEP_FRAMES_48K as f64)
+            let total_sub_energy: f64 = self.subwindows.iter().sum::<f64>()
+                * (STEP_FRAMES_48K as f64)
                 + self.subwin_energy_sum;
             let short_power = total_sub_energy / (self.total_frames as f64);
             if short_power > 0.0 {

@@ -29,17 +29,17 @@ type MigrationPlan struct {
 // actionable migration notes.
 func DryRunImportStationJSON(rawJSON []byte) (*MigrationPlan, error) {
 	var src struct {
-		Name        string `json:"name"`
-		ShortName   string `json:"short_name"`
-		Genre       string `json:"genre"`
-		EnableHLS   bool   `json:"enable_hls"`
-		BackendCfg  map[string]any `json:"backend_config"`
-		Playlists   []struct {
-			Name      string `json:"name"`
-			Order     string `json:"order"`
-			Weight    int    `json:"weight"`
-			IsEnabled bool   `json:"is_enabled"`
-			IsJingle  bool   `json:"is_jingle"`
+		Name       string         `json:"name"`
+		ShortName  string         `json:"short_name"`
+		Genre      string         `json:"genre"`
+		EnableHLS  bool           `json:"enable_hls"`
+		BackendCfg map[string]any `json:"backend_config"`
+		Playlists  []struct {
+			Name      string   `json:"name"`
+			Order     string   `json:"order"`
+			Weight    int      `json:"weight"`
+			IsEnabled bool     `json:"is_enabled"`
+			IsJingle  bool     `json:"is_jingle"`
 			Folders   []string `json:"folders"`
 		} `json:"playlists"`
 	}

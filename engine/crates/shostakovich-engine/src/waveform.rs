@@ -47,7 +47,9 @@ pub fn compute_file_waveform(
 
     for b in 0..buckets {
         let start_f = (b * total_frames) / buckets;
-        let end_f = (((b + 1) * total_frames) / buckets).max(start_f + 1).min(total_frames);
+        let end_f = (((b + 1) * total_frames) / buckets)
+            .max(start_f + 1)
+            .min(total_frames);
         let slice = &decoded.samples_48k_stereo[start_f * 2..end_f * 2];
 
         let mut max_p = 0.0_f32;
@@ -67,14 +69,27 @@ pub fn compute_file_waveform(
     // Detect leading & trailing digital silence below -54 dBFS (~0.0020 linear)
     let silence_thresh = 0.0020_f32;
     let mut cue_in = 0_usize;
-    for (idx, frame) in decoded.samples_48k_stereo.chunks_exact(2).enumerate() {
+    for (idx, frame) in decoded
+        .samples_48k_stereo
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .enumerate()
+    {
         if frame[0].abs().max(frame[1].abs()) >= silence_thresh {
             cue_in = idx;
             break;
         }
     }
     let mut cue_out = total_frames;
-    for (rev_idx, frame) in decoded.samples_48k_stereo.chunks_exact(2).rev().enumerate() {
+    for (rev_idx, frame) in decoded
+        .samples_48k_stereo
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .rev()
+        .enumerate()
+    {
         if frame[0].abs().max(frame[1].abs()) >= silence_thresh {
             cue_out = total_frames - rev_idx;
             break;
