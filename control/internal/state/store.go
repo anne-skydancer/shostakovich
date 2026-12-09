@@ -21,6 +21,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -714,7 +715,7 @@ func (s *Store) AuthenticateSFTPPublicKey(loginUser string, pubKey ssh.PublicKey
 		}
 		for _, authLine := range u.SSHAuthorizedKeys {
 			if sftpd.PublicKeysEqual(pubKey, authLine) {
-				cp := *u
+				cp := u.Clone()
 				matched = &cp
 				break
 			}
@@ -772,7 +773,7 @@ func toPublicUser(u User) PublicUser {
 		IsDisabled:          u.IsDisabled,
 		CanUseSFTP:          u.CanUseSFTP,
 		SSHKeyCount:         len(u.SSHAuthorizedKeys),
-		AllowedStationSlugs: u.AllowedStationSlugs,
+		AllowedStationSlugs: slices.Clone(u.AllowedStationSlugs),
 		CreatedAt:           u.CreatedAt,
 	}
 }
@@ -929,7 +930,7 @@ func (s *Store) ListStations() []Station {
 
 	out := make([]Station, len(s.data.Stations))
 	for i, ps := range s.data.Stations {
-		out[i] = ps.Station
+		out[i] = ps.Station.Clone()
 	}
 	return out
 }
@@ -1037,7 +1038,7 @@ func (s *Store) GetStation(slug string) (*Station, error) {
 	clean := strings.ToLower(strings.TrimSpace(slug))
 	for _, ps := range s.data.Stations {
 		if ps.Slug == clean {
-			stCopy := ps.Station
+			stCopy := ps.Station.Clone()
 			return &stCopy, nil
 		}
 	}
@@ -1155,7 +1156,7 @@ func (s *Store) UpsertDJAccount(stationSlug, username, password, displayName str
 	if err := s.saveLocked(); err != nil {
 		return nil, err
 	}
-	stCopy := ps.Station
+	stCopy := ps.Station.Clone()
 	return &stCopy, nil
 }
 
@@ -1205,7 +1206,7 @@ func (s *Store) UpsertLuaHook(stationSlug, slot string, isEnabled bool, scriptSo
 	if err := s.saveLocked(); err != nil {
 		return nil, err
 	}
-	stCopy := *st
+	stCopy := st.Clone()
 	return &stCopy, nil
 }
 
@@ -1236,7 +1237,7 @@ func (s *Store) UpdateBroadcastSettings(stationSlug, dspPreset string, shareEnco
 	if err := s.saveLocked(); err != nil {
 		return nil, err
 	}
-	stCopy := *st
+	stCopy := st.Clone()
 	return &stCopy, nil
 }
 
@@ -1291,7 +1292,7 @@ func (s *Store) SetHLSSettings(stationSlug string, enableHLS bool, segmentLenSec
 	if err := s.saveLocked(); err != nil {
 		return nil, err
 	}
-	stCopy := *st
+	stCopy := st.Clone()
 	return &stCopy, nil
 }
 
@@ -1410,7 +1411,7 @@ func (s *Store) SetMediaCueOverlay(stationSlug, relativePath string, cueInFrames
 	if err := s.saveLocked(); err != nil {
 		return nil, err
 	}
-	stCopy := *st
+	stCopy := st.Clone()
 	return &stCopy, nil
 }
 
@@ -1464,7 +1465,7 @@ func (s *Store) UpdatePodcastConfig(stationSlug string, cfg podcast.Config) (*St
 	if err := s.saveLocked(); err != nil {
 		return nil, err
 	}
-	stCopy := *st
+	stCopy := st.Clone()
 	return &stCopy, nil
 }
 
@@ -1566,7 +1567,7 @@ func (s *Store) PublishRecordingToPodcast(stationSlug, recordingFilename, title,
 	if err := s.saveLocked(); err != nil {
 		return nil, nil, err
 	}
-	stCopy := *st
+	stCopy := st.Clone()
 	return &ep, &stCopy, nil
 }
 
@@ -1617,7 +1618,7 @@ func (s *Store) SetStationLoopbackPorts(stationSlug string, icecastPort, djPort 
 	if err := s.saveLocked(); err != nil {
 		return nil, err
 	}
-	stCopy := *st
+	stCopy := st.Clone()
 	return &stCopy, nil
 }
 
@@ -1697,7 +1698,7 @@ func (s *Store) UpsertMount(stationSlug string, m MountConfig) (*Station, error)
 	if err := s.saveLocked(); err != nil {
 		return nil, err
 	}
-	stCopy := *st
+	stCopy := st.Clone()
 	return &stCopy, nil
 }
 
@@ -1769,7 +1770,7 @@ func (s *Store) UpsertPlaylist(stationSlug string, pl playlist.Playlist) (*playl
 	if err := s.saveLocked(); err != nil {
 		return nil, nil, err
 	}
-	stCopy := *st
+	stCopy := st.Clone()
 	plCopy := pl
 	return &plCopy, &stCopy, nil
 }
@@ -1800,7 +1801,7 @@ func (s *Store) DeletePlaylist(stationSlug string, playlistID int64) (*Station, 
 	if err := s.saveLocked(); err != nil {
 		return nil, err
 	}
-	stCopy := *st
+	stCopy := st.Clone()
 	return &stCopy, nil
 }
 
@@ -1820,8 +1821,8 @@ func (s *Store) SetPlaylistEnabled(stationSlug string, playlistID int64, enabled
 			if err := s.saveLocked(); err != nil {
 				return nil, nil, err
 			}
-			plCopy := st.Playlists[i]
-			stCopy := *st
+			plCopy := clonePlaylist(st.Playlists[i])
+			stCopy := st.Clone()
 			return &plCopy, &stCopy, nil
 		}
 	}
@@ -1892,8 +1893,8 @@ func (s *Store) AddItemsToPlaylist(
 	if err := s.saveLocked(); err != nil {
 		return nil, nil, err
 	}
-	plCopy := *pl
-	stCopy := *st
+	plCopy := clonePlaylist(*pl)
+	stCopy := st.Clone()
 	return &plCopy, &stCopy, nil
 }
 
@@ -1939,7 +1940,7 @@ func (s *Store) SetMediaMetadataOverlay(stationSlug string, in MediaMetadataInpu
 	if err := s.saveLocked(); err != nil {
 		return nil, err
 	}
-	stCopy := *st
+	stCopy := st.Clone()
 	return &stCopy, nil
 }
 
@@ -2039,7 +2040,7 @@ func (s *Store) RenameMediaPath(stationSlug, oldRel, newRel string) (*Station, e
 	if err := s.saveLocked(); err != nil {
 		return nil, err
 	}
-	stCopy := *st
+	stCopy := st.Clone()
 	return &stCopy, nil
 }
 
@@ -2079,7 +2080,7 @@ func (s *Store) DeleteMediaPath(stationSlug, relPath string) (*Station, error) {
 	if err := s.saveLocked(); err != nil {
 		return nil, err
 	}
-	stCopy := *st
+	stCopy := st.Clone()
 	return &stCopy, nil
 }
 
