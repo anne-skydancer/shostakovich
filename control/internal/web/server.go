@@ -1175,9 +1175,30 @@ func RunEngineLibraryAnalysis(store *state.Store, st state.Station, runtimeDir, 
 	return tracks, clipped, enc, nil
 }
 
+// materializeLocks serialises MaterializeStationArtifacts per runtime folder
+// and station, so HTTP handlers, the job worker and startup never interleave
+// writes for the same station.
+var materializeLocks sync.Map // key: runtimeDir + "\x00" + slug -> *sync.Mutex
+
+func materializeLock(runtimeDir, slug string) *sync.Mutex {
+	mu, _ := materializeLocks.LoadOrStore(runtimeDir+"\x00"+slug, &sync.Mutex{})
+	return mu.(*sync.Mutex)
+}
+
 // MaterializeStationArtifacts writes the station's autonomous snapshot.json,
 // loopback icecast.xml, and updated stock nginx configuration into runtimeDir.
+//
+// The station is re-read from the store once the per-station lock is held,
+// so when two callers race the files always end up reflecting the latest
+// stored state rather than whichever caller's copy happened to write last.
 func MaterializeStationArtifacts(store *state.Store, st state.Station, runtimeDir string) error {
+	mu := materializeLock(runtimeDir, st.Slug)
+	mu.Lock()
+	defer mu.Unlock()
+	if fresh, err := store.GetStation(st.Slug); err == nil {
+		st = *fresh
+	}
+
 	stDir := filepath.Join(runtimeDir, "stations", st.Slug)
 	for _, sub := range []string{"icecast-logs", "icecast-web", "icecast-admin", "public", "hls"} {
 		if err := os.MkdirAll(filepath.Join(stDir, sub), 0o755); err != nil {

@@ -33,6 +33,8 @@ import (
 	"github.com/anne-skydancer/shostakovich/control/internal/sftpd"
 	"github.com/anne-skydancer/shostakovich/control/internal/storage"
 	"golang.org/x/crypto/ssh"
+
+	"github.com/anne-skydancer/shostakovich/control/internal/fsutil"
 )
 
 var (
@@ -2527,11 +2529,7 @@ func (s *Store) saveLocked() error {
 		return err
 	}
 	dst := filepath.Join(s.dataDir, "platform_state.json")
-	tmp := dst + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
-		return err
-	}
-	if err := os.Rename(tmp, dst); err != nil {
+	if err := fsutil.WriteFileAtomic(dst, raw, 0o600, 0o750); err != nil {
 		return err
 	}
 	if s.pgConn != nil {

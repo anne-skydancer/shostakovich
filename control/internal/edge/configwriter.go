@@ -15,6 +15,8 @@ import (
 	"text/template"
 
 	"github.com/anne-skydancer/shostakovich/control/internal/state"
+
+	"github.com/anne-skydancer/shostakovich/control/internal/fsutil"
 )
 
 var safeHostRe = regexp.MustCompile(`^[a-zA-Z0-9.-]+$`)
@@ -278,14 +280,8 @@ func RenderNginxConfig(in NginxPlatformInput) (string, error) {
 	return b.String(), nil
 }
 
-// WriteAtomicFile writes content to path via temporary file + rename.
+// WriteAtomicFile writes content to path via a unique temporary file, fsync
+// and rename, so concurrent writers cannot truncate each other's output.
 func WriteAtomicFile(path string, content []byte, perm os.FileMode) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
-		return err
-	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, content, perm); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
+	return fsutil.WriteFileAtomic(path, content, perm, 0o750)
 }

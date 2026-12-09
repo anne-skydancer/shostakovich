@@ -12,6 +12,8 @@ import (
 	"path/filepath"
 	"sync"
 	"time"
+
+	"github.com/anne-skydancer/shostakovich/control/internal/fsutil"
 )
 
 // Standard background job kinds replacing Redis + Supervisor workers.
@@ -338,11 +340,7 @@ func (l *LocalJobBackend) saveLocked() error {
 	if err != nil {
 		return err
 	}
-	tmp := l.filePath + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, l.filePath)
+	return fsutil.WriteFileAtomic(l.filePath, raw, 0o600, 0o750)
 }
 
 func marshalJobPayload(payload any) (json.RawMessage, error) {
