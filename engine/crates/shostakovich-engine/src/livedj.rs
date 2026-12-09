@@ -16,7 +16,7 @@ use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -221,10 +221,18 @@ where
     S: Read + Write + Send + Sync + 'static,
 {
     let mut reader = BufReader::new(stream);
+    let mut header_budget = MAX_DJ_HEADER_BYTES;
     let mut request_line = String::new();
-    let n = reader
-        .read_line(&mut request_line)
-        .map_err(|e| format!("read request line: {e}"))?;
+    let n = match read_bounded_line(&mut reader, &mut request_line, &mut header_budget) {
+        Ok(n) => n,
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+            let _ = reader
+                .get_mut()
+                .write_all(b"HTTP/1.1 431 Request Header Fields Too Large\r\n\r\n");
+            return Err(format!("read request line: {e}"));
+        }
+        Err(e) => return Err(format!("read request line: {e}")),
+    };
     if n == 0 {
         return Ok(());
     }
@@ -249,9 +257,16 @@ where
 
     loop {
         let mut line = String::new();
-        let read_n = reader
-            .read_line(&mut line)
-            .map_err(|e| format!("read header: {e}"))?;
+        let read_n = match read_bounded_line(&mut reader, &mut line, &mut header_budget) {
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                let _ = reader
+                    .get_mut()
+                    .write_all(b"HTTP/1.1 431 Request Header Fields Too Large\r\n\r\n");
+                return Err(format!("read header: {e}"));
+            }
+            Err(e) => return Err(format!("read header: {e}")),
+        };
         if read_n == 0 || line == "\r\n" || line == "\n" {
             break;
         }
@@ -342,6 +357,61 @@ where
 pub type DjAccountsProvider =
     Arc<dyn Fn() -> (Vec<DjAccountSnapshot>, bool, Option<PathBuf>) + Send + Sync>;
 
+/// Upper bound on the request line plus all headers of a DJ connection.
+pub const MAX_DJ_HEADER_BYTES: usize = 8 * 1024;
+
+/// Concurrent DJ connections accepted at once (authenticated or not). Only
+/// one DJ can be on air; the rest covers reconnects and a few stray clients.
+pub const MAX_DJ_CONNECTIONS: usize = 4;
+
+/// Reads one line, charging it against `budget`. Fails with `InvalidData`
+/// once the budget is exhausted, so a client cannot make us buffer an
+/// unbounded header.
+fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    buf: &mut String,
+    budget: &mut usize,
+) -> std::io::Result<usize> {
+    let limit = (*budget as u64).saturating_add(1);
+    let n = reader.by_ref().take(limit).read_line(buf)?;
+    if n > *budget {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("request headers exceed {MAX_DJ_HEADER_BYTES} bytes"),
+        ));
+    }
+    *budget -= n;
+    Ok(n)
+}
+
+/// Decrements the live connection count when a DJ connection thread ends.
+struct ConnectionSlot(Arc<AtomicUsize>);
+
+impl Drop for ConnectionSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Claims a connection slot, or returns `None` when `max` are already in use.
+fn try_claim_slot(active: &Arc<AtomicUsize>, max: usize) -> Option<ConnectionSlot> {
+    let mut current = active.load(Ordering::Acquire);
+    loop {
+        if current >= max {
+            return None;
+        }
+        match active.compare_exchange_weak(
+            current,
+            current + 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return Some(ConnectionSlot(Arc::clone(active))),
+            Err(actual) => current = actual,
+        }
+    }
+}
+
 /// Spawns a non-blocking loopback TCP listener on `127.0.0.1:<port>` for Live DJ connections.
 pub fn spawn_loopback_dj_listener(
     port: u16,
@@ -358,9 +428,17 @@ pub fn spawn_loopback_dj_listener(
     let _ = listener.set_nonblocking(true);
 
     thread::spawn(move || {
+        let active = Arc::new(AtomicUsize::new(0));
         while !shutdown.load(Ordering::Acquire) {
             match listener.accept() {
-                Ok((stream, _peer)) => {
+                Ok((mut stream, _peer)) => {
+                    // Refuse before allocating a thread or any buffers.
+                    let Some(slot) = try_claim_slot(&active, MAX_DJ_CONNECTIONS) else {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                        let _ = stream.write_all(b"HTTP/1.1 503 Service Unavailable\r\n\r\n");
+                        continue;
+                    };
                     let _ = stream.set_nonblocking(false);
                     let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
                     let br = Arc::clone(&bridge);
@@ -368,6 +446,7 @@ pub fn spawn_loopback_dj_listener(
                     let lw = lua_worker.clone();
                     let sd = Arc::clone(&shutdown);
                     thread::spawn(move || {
+                        let _slot = slot;
                         let _ = handle_dj_stream(
                             stream,
                             &br,
@@ -510,4 +589,94 @@ fn decode_base64(input: &str) -> Option<Vec<u8>> {
         }
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    /// In-memory transport: reads from `input`, collects writes in `output`.
+    struct MemStream {
+        input: Cursor<Vec<u8>>,
+        output: Arc<Mutex<Vec<u8>>>,
+    }
+
+    impl Read for MemStream {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.input.read(buf)
+        }
+    }
+
+    impl Write for MemStream {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.output.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn run(input: Vec<u8>) -> (Result<(), String>, String) {
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let stream = MemStream {
+            input: Cursor::new(input),
+            output: Arc::clone(&output),
+        };
+        let bridge = LiveDjBridge::new();
+        let res = handle_dj_stream(
+            stream,
+            &bridge,
+            &[],
+            None,
+            false,
+            None,
+            &AtomicBool::new(false),
+        );
+        let out = String::from_utf8_lossy(&output.lock().unwrap()).into_owned();
+        (res, out)
+    }
+
+    #[test]
+    fn oversized_request_line_is_rejected_with_431() {
+        let mut req = b"SOURCE /".to_vec();
+        req.extend(std::iter::repeat_n(b'a', MAX_DJ_HEADER_BYTES * 4));
+        let (res, out) = run(req);
+        assert!(res.is_err());
+        assert!(out.starts_with("HTTP/1.1 431"), "got {out:?}");
+    }
+
+    #[test]
+    fn oversized_headers_are_rejected_with_431() {
+        let mut req = b"SOURCE /live.mp3 ICE/1.0\r\n".to_vec();
+        // Many small headers that together exceed the budget.
+        for i in 0..2_000 {
+            req.extend_from_slice(format!("X-Pad-{i}: aaaaaaaa\r\n").as_bytes());
+        }
+        req.extend_from_slice(b"\r\n");
+        let (res, out) = run(req);
+        assert!(res.is_err());
+        assert!(out.starts_with("HTTP/1.1 431"), "got {out:?}");
+    }
+
+    #[test]
+    fn normal_headers_still_reach_authentication() {
+        let req = b"SOURCE /live.mp3 ICE/1.0\r\nAuthorization: Basic Zm9vOmJhcg==\r\n\r\n".to_vec();
+        let (res, out) = run(req);
+        assert_eq!(res.unwrap_err(), "DJ authentication failed");
+        assert!(out.starts_with("HTTP/1.1 401"), "got {out:?}");
+    }
+
+    #[test]
+    fn connection_slots_are_capped_and_released() {
+        let active = Arc::new(AtomicUsize::new(0));
+        let slots: Vec<_> = (0..MAX_DJ_CONNECTIONS)
+            .map(|_| try_claim_slot(&active, MAX_DJ_CONNECTIONS).expect("slot available"))
+            .collect();
+        assert!(try_claim_slot(&active, MAX_DJ_CONNECTIONS).is_none());
+        drop(slots);
+        assert_eq!(active.load(Ordering::Acquire), 0);
+        assert!(try_claim_slot(&active, MAX_DJ_CONNECTIONS).is_some());
+    }
 }

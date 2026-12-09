@@ -130,9 +130,11 @@ pub fn handle_rpc_request(state: &EngineSharedState, req: JsonRpcRequest) -> Jso
                         format!("lua staging validation rejected snapshot: {lua_err}"),
                     );
                 }
-                if let Err(e) =
-                    write_atomic_json(&state.runtime_station_dir.join("snapshot.json"), &new_snap)
-                {
+                if let Err(e) = write_atomic_json(
+                    &state.runtime_station_dir.join("snapshot.json"),
+                    &new_snap,
+                    PRIVATE_FILE_MODE,
+                ) {
                     return JsonRpcResponse::err(
                         req.id,
                         -32001,
@@ -181,16 +183,41 @@ pub fn handle_rpc_request(state: &EngineSharedState, req: JsonRpcRequest) -> Jso
     }
 }
 
-fn write_atomic_json<T: serde::Serialize>(dst: &Path, value: &T) -> Result<(), String> {
+/// Atomically replaces `dst` with pretty JSON, created with `mode` on Unix.
+///
+/// `snapshot.json` carries the Icecast source and DJ passwords, so it and the
+/// cursor are written `0600`; files nginx serves (nowplaying.json) use `0644`.
+fn write_atomic_json<T: serde::Serialize>(dst: &Path, value: &T, mode: u32) -> Result<(), String> {
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
     }
     let bytes = serde_json::to_vec_pretty(value).map_err(|e| format!("serialize json: {e}"))?;
     let tmp = dst.with_extension("json.tmp");
-    fs::write(&tmp, &bytes).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+    let _ = fs::remove_file(&tmp);
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(mode);
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
+    let mut f = opts
+        .open(&tmp)
+        .map_err(|e| format!("create {}: {e}", tmp.display()))?;
+    std::io::Write::write_all(&mut f, &bytes)
+        .and_then(|()| f.sync_all())
+        .map_err(|e| format!("write {}: {e}", tmp.display()))?;
+    drop(f);
     fs::rename(&tmp, dst).map_err(|e| format!("rename {}: {e}", dst.display()))?;
     Ok(())
 }
+
+/// Mode for files holding secrets or private state.
+const PRIVATE_FILE_MODE: u32 = 0o600;
+/// Mode for files served to listeners through nginx.
+const PUBLIC_FILE_MODE: u32 = 0o644;
 
 fn load_persisted_cursor(station_dir: &Path) -> Option<PlaybackCursorState> {
     let raw = fs::read(station_dir.join("cursor.json")).ok()?;
@@ -198,7 +225,7 @@ fn load_persisted_cursor(station_dir: &Path) -> Option<PlaybackCursorState> {
 }
 
 fn persist_cursor(station_dir: &Path, cursor: &PlaybackCursorState) {
-    let _ = write_atomic_json(&station_dir.join("cursor.json"), cursor);
+    let _ = write_atomic_json(&station_dir.join("cursor.json"), cursor, PRIVATE_FILE_MODE);
 }
 
 fn output_topology_changed(old: &StationSnapshot, new: &StationSnapshot) -> bool {
@@ -485,6 +512,7 @@ pub fn run_broadcast_loop(state: Arc<EngineSharedState>, max_quanta_for_test: Op
     let _ = write_atomic_json(
         &state.runtime_station_dir.join("public/nowplaying.json"),
         &initial_np,
+        PUBLIC_FILE_MODE,
     );
 
     let clock_origin = Instant::now();
@@ -651,6 +679,7 @@ pub fn run_broadcast_loop(state: Arc<EngineSharedState>, max_quanta_for_test: Op
                         let _ = write_atomic_json(
                             &state.runtime_station_dir.join("public/nowplaying.json"),
                             &np,
+                            PUBLIC_FILE_MODE,
                         );
                         let label = if !display_track.artist.is_empty() {
                             format!("{} - {}", display_track.artist, display_track.title)
@@ -729,6 +758,7 @@ pub fn run_broadcast_loop(state: Arc<EngineSharedState>, max_quanta_for_test: Op
                 let _ = write_atomic_json(
                     &state.runtime_station_dir.join("public/nowplaying.json"),
                     &np,
+                    PUBLIC_FILE_MODE,
                 );
                 outputs.announce_label(&format!(
                     "{} - {}",
@@ -1030,6 +1060,34 @@ mod tests {
     use livedj::handle_dj_stream;
     use shostakovich_ipc::{DjAccountSnapshot, MountSnapshot, QueuedTrack};
     use std::net::{TcpListener, TcpStream};
+
+    #[cfg(unix)]
+    #[test]
+    fn private_json_files_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = env::temp_dir().join(format!("shost-mode-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let snap = dir.join("snapshot.json");
+        let np = dir.join("nowplaying.json");
+        write_atomic_json(
+            &snap,
+            &serde_json::json!({"icecast_source_password": "s"}),
+            PRIVATE_FILE_MODE,
+        )
+        .unwrap();
+        write_atomic_json(&np, &serde_json::json!({"title": "t"}), PUBLIC_FILE_MODE).unwrap();
+        // Rewriting keeps the mode (the temp file is created fresh each time).
+        write_atomic_json(
+            &snap,
+            &serde_json::json!({"icecast_source_password": "t"}),
+            PRIVATE_FILE_MODE,
+        )
+        .unwrap();
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&snap), 0o600);
+        assert_eq!(mode(&np), 0o644);
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     fn build_wav_bytes_48k_stereo(frames: usize) -> Vec<u8> {
         let channels: u16 = 2;
