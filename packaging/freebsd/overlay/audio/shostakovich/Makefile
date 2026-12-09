@@ -24,7 +24,7 @@ CGO_ENABLED=	0
 USE_GITHUB=	yes
 GH_ACCOUNT=	anne-skydancer
 GH_PROJECT=	shostakovich
-GH_TAGNAME=	v0.1.0-r13
+GH_TAGNAME=	v0.1.0-r14
 
 UID_FILES=	${PORTSDIR}/UIDs ${.CURDIR}/../../UIDs
 GID_FILES=	${PORTSDIR}/GIDs ${.CURDIR}/../../GIDs
