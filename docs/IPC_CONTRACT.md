@@ -35,6 +35,8 @@ Every message on `runner.sock` and `engine.sock` is framed as:
 - **Body:** UTF-8 JSON-RPC 2.0 object (`"jsonrpc": "2.0"`), carrying `"protocol_version": 1`.
 
 ### 3.1 Runner → Engine Methods
+
+> **v0.1 implementation status:** the engine implements `engine.ping`, `engine.apply_snapshot`, `engine.validate_lua`, `engine.queue_next`, `engine.skip_track`, `engine.skip_unit` and `engine.shutdown_graceful`. `engine.enqueue_immediate` and `engine.kick_live_dj` below are **planned, not implemented**.
 - `engine.ping` → Returns uptime, monotonic sample counter (`samples_rendered_48k`), active DSP preset, memory stats, and per-output ring occupancy.
 - `engine.apply_snapshot` → Delivers updated mounts, HLS variants, `share_encoders`, DSP preset/chain parameters, Lua hook scripts (`top`, `pre_playlists`, `pre_live`, `pre_crossfade`, `main`, `bottom`), and materialized track lookahead entries (with local file paths, cue points, BS.1770 track/album LUFS, and `clipped_play_count`). Invalid Lua scripts return error `-32010` (`LUA_VALIDATION_FAILED`) while keeping the active broadcast untouched.
 - `engine.enqueue_immediate` → Inserts a high-priority interrupting announcement, listener request, or operator skip command.
@@ -42,6 +44,8 @@ Every message on `runner.sock` and `engine.sock` is framed as:
 - `engine.shutdown_graceful` → Flushes recordings, closes Icecast source mounts cleanly, and exits.
 
 ### 3.2 Engine → Runner Asynchronous Notifications
+
+> **v0.1 implementation status: not implemented.** The engine does not emit any `event.*` notifications yet and `runner.sock` does not exist; it only writes `public/nowplaying.json`. Play history and `clipped_play_count` are therefore not updated (remediation plan item 2.2).
 - `event.track_started` → Emitted at exact transition boundary (`media_id`, `started_at_utc`, `gain_applied_db`, `was_gapless`).
 - `event.clipped_file_aired` → Increments `clipped_play_count` in PostgreSQL; once `clipped_play_count >= 2`, control plane and local snapshot quarantine the file from future rotation.
 - `event.live_dj_state` → `connected` / `on_air` / `grace_wait` / `disconnected` (with DJ account ID and remote address).

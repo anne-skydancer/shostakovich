@@ -1,6 +1,9 @@
 # Deploying Shostakovich (`v0.1.0`)
 
-Shostakovich deploys natively inside **FreeBSD 14/15 VNET jails** (`ZFS` or `UFS`) and **hardened Linux chroots** (`s6`, `dinit`, `OpenRC`, or `systemd`) with **zero Docker dependencies** and **zero third-party/social bloat**.
+Shostakovich deploys natively inside **FreeBSD 14/15 VNET jails** (`ZFS` or `UFS`). Linux chroot packaging (`s6`, `dinit`, `OpenRC`, `systemd`) exists but is **not yet installable as shipped** (see section 2). There are no Docker dependencies and no third-party or social integrations.
+
+> [!WARNING]
+> v0.1 has **no TLS** and **no per-user permission checks**. Run it on a trusted network, or behind a TLS-terminating proxy that you control, and give logins only to people you would trust with full admin rights.
 
 ---
 
@@ -10,11 +13,12 @@ Shostakovich deploys natively inside **FreeBSD 14/15 VNET jails** (`ZFS` or `UFS
    ```sh
    pkg install shostakovich
    ```
-   This creates `shostakovich:shostakovich` (`UID/GID 747`) and pulls in stock `icecast`, `nginx`, `postgresql`, and `ffmpeg`.
-2. Run the VNET jail bootstrap helper:
+   This creates `shostakovich:shostakovich` (`UID/GID 747`) and pulls in stock `icecast`, `nginx` and `ffmpeg`. PostgreSQL is optional (port option `PGSQL`, off by default); without it, state lives in `/var/db/shostakovich/platform_state.json`.
+2. Run the VNET jail bootstrap helper. It is safe to re-run. It adds `include /usr/local/etc/nginx/conf.d/*.conf;` to the `http {}` block of `nginx.conf` (keeping `nginx.conf.pre-shostakovich` as a backup), checks the config with `nginx -t`, and starts nginx and Shostakovich:
    ```sh
    sh /usr/local/share/shostakovich/freebsd/vnet-jail-bootstrap.sh --host radio.example.org
    ```
+   The `shostakovich` service starts three processes: `shostakovich-nginx-reload` (root, installs the generated nginx config and reloads nginx when stations change), `shostakovich-runner` and `shostakovich-control` (both unprivileged). Check them with `service shostakovich status`, and check the last nginx reload with `GET /api/v1/system/edge`.
 3. Claim the platform once (permanently writes `OWNED.lock` and disarms `/setup`):
    ```sh
    su -m shostakovich -c "shostakovich setup --host radio.example.org --email you@example.org --password 'your-strong-passphrase'"
@@ -26,7 +30,10 @@ Shostakovich deploys natively inside **FreeBSD 14/15 VNET jails** (`ZFS` or `UFS
 
 ---
 
-## 2. Hardened Linux Chroot (`s6`, `dinit`, `OpenRC`, `systemd`)
+## 2. Linux Chroot (`s6`, `dinit`, `OpenRC`, `systemd`): not yet installable
+
+> [!CAUTION]
+> The Linux packages do not install and start correctly in v0.1. The builds need vendored crates, the chroot is not populated with binaries, and the `dinit` file drops root before `chroot`. These are tracked in the remediation plan (Stage L). The steps below describe the intended flow.
 
 Build from `packaging/arch/PKGBUILD`, `packaging/debian`, or `packaging/rpm/shostakovich.spec`, then run inside the chroot:
 
@@ -35,7 +42,7 @@ sh /usr/share/shostakovich/chroot/linux-chroot-bootstrap.sh --init s6 --host rad
 # (--init accepts s6, dinit, openrc, or systemd on equal footing)
 ```
 
-`shostakovich-control` and `shostakovich-runner` self-apply `PR_SET_NO_NEW_PRIVS`, `PR_SET_DUMPABLE(0)`, and Linux Landlock filesystem scoping independently of whichever init system launches them.
+The service definitions set `no_new_privs`. The daemons do **not** yet apply their own Landlock or seccomp policy.
 
 ---
 
@@ -43,10 +50,11 @@ sh /usr/share/shostakovich/chroot/linux-chroot-bootstrap.sh --init s6 --host rad
 
 * **Portless External Stream URLs:**
   * Plain HTTP (for hardware internet radios & external players): `http://<host>/<station>/stream/radio.mp3`
-  * HTTPS (for browsers & public player): `https://<host>/<station>/stream/radio.mp3`
-  * Ogg Vorbis (`oxivorbis` / `libvorbis 1.3.7`): `http(s)://<host>/<station>/stream/radio.ogg`
-  * Static NowPlaying JSON: `http(s)://<host>/<station>/nowplaying.json`
-  * Static RSS 2.0 Podcast XML: `http(s)://<host>/<station>/podcast.xml`
+  * HTTPS: not served in v0.1 (no TLS yet)
+  * Ogg Vorbis (`oxivorbis` / `libvorbis 1.3.7`): `http://<host>/<station>/stream/radio.ogg`
+  * Static NowPlaying JSON: `http://<host>/<station>/nowplaying.json`
+  * Static RSS 2.0 Podcast XML: `http://<host>/<station>/podcast.xml` (episode audio downloads do not work yet; see README, Known limitations)
+  * Icecast admin pages and source connections are **not** reachable through nginx: `/<station>/stream/admin` returns 403 and stream URLs accept only `GET` and `HEAD`.
 * **Per-Mount Pure-Rust MP3 Encoder Selection (`mp3lame_rs` vs `rusty_mp3`):**
   Each MP3 mount can independently select:
   * `mp3lame_rs` — Classical & orchestral reference psychoacoustic port of `libmp3lame 3.100` (default for `classical` stations).
@@ -72,10 +80,13 @@ Uploading `Artist/Album/1-01 Track.flac` automatically triggers hierarchy scanni
 
 ---
 
-## 5. End-to-End Live Multi-Daemon Qualification (`shostakovich qualify`)
+## 5. Self-Test (`shostakovich qualify`)
 
-Verify the complete live runtime stack (`shostakovich-control` + `shostakovich-runner` + `shostakovich-engine` + loopback `icecast` + `nginx` + SFTP + BS.1770 loudness + sacred gapless album playback + mid-album crash resume + WebDJ takeover + RSS 2.0 podcast delivery) on any host or inside a clean jail/chroot:
+Runs the control plane, runner, engine, loopback `icecast`, SFTP, BS.1770 loudness analysis, gapless album playback, mid-album crash resume, WebDJ takeover and podcast feed together in a scratch folder:
 
 ```sh
 shostakovich qualify
 ```
+
+> [!NOTE]
+> `qualify` starts its own processes and falls back to an embedded stand-in when Icecast is not installed. A pass shows the components work together; it does **not** prove that the installed rc.d services, the real Icecast or nginx are configured correctly.
