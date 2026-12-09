@@ -92,10 +92,10 @@ type MetadataServiceConfig struct {
 }
 
 type MountConfig struct {
-	MountPath    string `json:"mount_path"`              // e.g. "/radio.mp3"
-	DisplayName  string `json:"display_name"`            // e.g. "192 kbps MP3"
-	Format       string `json:"format"`                  // "mp3", "ogg_vorbis", "aac_lc"
-	MP3Encoder   string `json:"mp3_encoder,omitempty"`   // "rusty_mp3" (fast/general) or "mp3lame_rs" (classical/reference)
+	MountPath    string `json:"mount_path"`            // e.g. "/radio.mp3"
+	DisplayName  string `json:"display_name"`          // e.g. "192 kbps MP3"
+	Format       string `json:"format"`                // "mp3", "ogg_vorbis", "aac_lc"
+	MP3Encoder   string `json:"mp3_encoder,omitempty"` // "rusty_mp3" (fast/general) or "mp3lame_rs" (classical/reference)
 	BitrateKbps  uint16 `json:"bitrate_kbps"`
 	IsDefault    bool   `json:"is_default"`
 	IsPublic     bool   `json:"is_public"`

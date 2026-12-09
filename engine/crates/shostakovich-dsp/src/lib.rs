@@ -100,7 +100,11 @@ pub fn compute_static_gain_linear(
 pub fn apply_gain_and_ceiling_in_place(interleaved_stereo: &mut [f32], gain: f32, ceiling: f32) {
     let lim = ceiling.abs().min(1.0);
     for sample in interleaved_stereo.iter_mut() {
-        let v = if sample.is_finite() { *sample * gain } else { 0.0 };
+        let v = if sample.is_finite() {
+            *sample * gain
+        } else {
+            0.0
+        };
         *sample = v.clamp(-lim, lim);
     }
 }
@@ -126,7 +130,11 @@ pub fn upmix_or_downmix_to_stereo(input: &[f32], channels: usize, out_stereo: &m
         _ => {
             for frame in input.chunks_exact(channels) {
                 // Standard ITU fold-down when >2 channels: L + 0.707*C, R + 0.707*C
-                let c = if channels >= 3 { frame[2] * 0.70710677 } else { 0.0 };
+                let c = if channels >= 3 {
+                    frame[2] * 0.70710677
+                } else {
+                    0.0
+                };
                 out_stereo.push((frame[0] + c) * 0.70710677);
                 out_stereo.push((frame[1] + c) * 0.70710677);
             }
@@ -168,7 +176,7 @@ impl StereoResampler {
             return;
         }
 
-        for frame in in_stereo.chunks_exact(2) {
+        for frame in in_stereo.as_chunks::<2>().0 {
             self.hist[0] = self.hist[1];
             self.hist[1] = self.hist[2];
             self.hist[2] = self.hist[3];

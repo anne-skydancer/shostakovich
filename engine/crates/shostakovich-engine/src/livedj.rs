@@ -174,16 +174,20 @@ impl LiveDjCrossfader {
         if self.dj_scratch.len() != autodj_quantum.len() {
             self.dj_scratch.resize(autodj_quantum.len(), 0.0);
         }
-        let (want_dj, dj_name, show_title) =
-            bridge.pull_quantum(&mut self.dj_scratch, Duration::from_millis(u64::from(grace_ms)));
+        let (want_dj, dj_name, show_title) = bridge.pull_quantum(
+            &mut self.dj_scratch,
+            Duration::from_millis(u64::from(grace_ms)),
+        );
 
         if !want_dj && self.mix_pos <= 0.0 {
             return (false, String::new(), String::new());
         }
 
         for (auto_frame, dj_frame) in autodj_quantum
-            .chunks_exact_mut(2)
-            .zip(self.dj_scratch.chunks_exact(2))
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .zip(self.dj_scratch.as_chunks::<2>().0.iter())
         {
             if want_dj {
                 self.mix_pos = (self.mix_pos + self.step_per_frame).min(1.0);
@@ -225,7 +229,7 @@ where
         return Ok(());
     }
 
-    let parts: Vec<&str> = request_line.trim().split_whitespace().collect();
+    let parts: Vec<&str> = request_line.split_whitespace().collect();
     if parts.len() < 2 {
         return Err("malformed DJ request line".into());
     }
@@ -334,11 +338,15 @@ where
     decode_res.map_err(|e| e.to_string())
 }
 
+/// Supplies the current DJ accounts, the record-live-DJ flag, and the recordings folder.
+pub type DjAccountsProvider =
+    Arc<dyn Fn() -> (Vec<DjAccountSnapshot>, bool, Option<PathBuf>) + Send + Sync>;
+
 /// Spawns a non-blocking loopback TCP listener on `127.0.0.1:<port>` for Live DJ connections.
 pub fn spawn_loopback_dj_listener(
     port: u16,
     bridge: Arc<LiveDjBridge>,
-    accounts_provider: Arc<dyn Fn() -> (Vec<DjAccountSnapshot>, bool, Option<PathBuf>) + Send + Sync>,
+    accounts_provider: DjAccountsProvider,
     lua_worker: LuaAsyncWorker,
     shutdown: Arc<AtomicBool>,
 ) -> Result<(), String> {
@@ -403,7 +411,7 @@ fn open_live_recorder(
     ))
 }
 
-fn infer_stream_ext_hint<'a>(content_type: &str, mount_path: &'a str) -> Option<&'static str> {
+fn infer_stream_ext_hint(content_type: &str, mount_path: &str) -> Option<&'static str> {
     if content_type.contains("mpeg") || content_type.contains("mp3") {
         return Some("mp3");
     }
@@ -431,7 +439,10 @@ fn infer_stream_ext_hint<'a>(content_type: &str, mount_path: &'a str) -> Option<
     }
 }
 
-fn authenticate_dj_basic(header: &str, accounts: &[DjAccountSnapshot]) -> Option<DjAccountSnapshot> {
+fn authenticate_dj_basic(
+    header: &str,
+    accounts: &[DjAccountSnapshot],
+) -> Option<DjAccountSnapshot> {
     let encoded = header
         .strip_prefix("Basic ")
         .or_else(|| header.strip_prefix("basic "))?

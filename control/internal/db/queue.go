@@ -16,10 +16,10 @@ import (
 
 // Standard background job kinds replacing Redis + Supervisor workers.
 const (
-	JobKindLibraryScan      = "library.scan"
-	JobKindStoragePrefetch  = "storage.prefetch"
-	JobKindStorageVerify    = "storage.verify"
-	JobKindRecordingUpload  = "storage.upload_recording"
+	JobKindLibraryScan     = "library.scan"
+	JobKindStoragePrefetch = "storage.prefetch"
+	JobKindStorageVerify   = "storage.verify"
+	JobKindRecordingUpload = "storage.upload_recording"
 )
 
 // JobState mirrors background_jobs.state in 0001_initial_schema.sql.

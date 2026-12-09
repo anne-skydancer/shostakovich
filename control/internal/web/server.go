@@ -817,10 +817,10 @@ func (s *Server) handleStationSubroutes(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 		var req struct {
-			RelativePath   string  `json:"relative_path"`
-			CueInFrames48k *uint64 `json:"cue_in_frames_48k"`
+			RelativePath    string  `json:"relative_path"`
+			CueInFrames48k  *uint64 `json:"cue_in_frames_48k"`
 			CueOutFrames48k *uint64 `json:"cue_out_frames_48k"`
-			CrossfadeMs    *uint32 `json:"crossfade_ms"`
+			CrossfadeMs     *uint32 `json:"crossfade_ms"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})

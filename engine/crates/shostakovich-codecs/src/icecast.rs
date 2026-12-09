@@ -128,15 +128,15 @@ impl IcecastSourceClient {
         if self.stream.is_none() {
             self.connect()?;
         }
-        if let Some(ref mut s) = self.stream {
-            if let Err(_err) = s.write_all(bytes) {
-                self.stream = None;
-                self.connect()?;
-                if let Some(ref mut retry_s) = self.stream {
-                    retry_s
-                        .write_all(bytes)
-                        .map_err(|e| format!("Icecast write after reconnect failed: {e}"))?;
-                }
+        if let Some(ref mut s) = self.stream
+            && let Err(_err) = s.write_all(bytes)
+        {
+            self.stream = None;
+            self.connect()?;
+            if let Some(ref mut retry_s) = self.stream {
+                retry_s
+                    .write_all(bytes)
+                    .map_err(|e| format!("Icecast write after reconnect failed: {e}"))?;
             }
         }
         Ok(())

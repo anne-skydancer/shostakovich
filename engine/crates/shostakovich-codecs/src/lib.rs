@@ -258,7 +258,11 @@ mod tests {
             .expect("encode mp3lame-rs");
         lame_enc.flush(&mut lame_bytes).expect("flush mp3lame-rs");
         assert!(lame_bytes.len() > 2_000);
-        assert_eq!(lame_bytes.len() % 576, 0, "48 kHz 192 kbps CBR frames are 576 B");
+        assert_eq!(
+            lame_bytes.len() % 576,
+            0,
+            "48 kHz 192 kbps CBR frames are 576 B"
+        );
         assert_ne!(
             lame_bytes, mp3_bytes,
             "Mp3LameRsStreamEncoder must run genuine LAME Joint-Stereo + reservoir engine"
